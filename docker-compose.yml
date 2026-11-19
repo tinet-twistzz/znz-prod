@@ -33,9 +33,10 @@ services:
       ANALYZE_MAX_WORKERS: ${ANALYZE_MAX_WORKERS:-20}
       MULTI_LABEL: ${MULTI_LABEL:-false}
       DB_URL: ${DB_URL:-postgresql://postgres:postgres@postgres:5432/znz}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash}
-      TEACHER_MODEL: ${TEACHER_MODEL:-gemini-4-argon}
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_BASE_URL: ${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash-1017}
+      TEACHER_MODEL: ${TEACHER_MODEL:-qwen4-max}
       FEISHU_APP_ID: ${FEISHU_APP_ID:-}
       FEISHU_APP_SECRET: ${FEISHU_APP_SECRET:-}
       FEISHU_DEFAULT_RECEIVE_ID: ${FEISHU_DEFAULT_RECEIVE_ID:-}
@@ -44,8 +45,8 @@ services:
       FEISHU_BITABLE_TABLE_ID: ${FEISHU_BITABLE_TABLE_ID:-}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,postgres,.feishu.cn,.larksuite.com}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,postgres,.feishu.cn,.larksuite.com,.aliyuncs.com}
       http_proxy: ${HTTP_PROXY:-}
       https_proxy: ${HTTPS_PROXY:-}
-      no_proxy: ${NO_PROXY:-localhost,127.0.0.1,postgres,.feishu.cn,.larksuite.com}
+      no_proxy: ${NO_PROXY:-localhost,127.0.0.1,postgres,.feishu.cn,.larksuite.com,.aliyuncs.com}
     restart: unless-stopped
