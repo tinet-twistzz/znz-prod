@@ -11,9 +11,10 @@
 
 | 变量名 | 是否必填 | 默认值 / 示例 | 作用说明 |
 | :--- | :--- | :--- | :--- |
-| **`GEMINI_API_KEY`** | **必填** | `AIzaSy...` | 调用工作模型与教师模型的 API 密钥 |
-| **`GEMINI_MODEL`** | 选填 | `gemini-3.5-flash` | 每日群聊切片推理与沙盒回测使用的工作模型 |
-| **`TEACHER_MODEL`** | 选填 | `gemini-4-argon` | 规则误报触发阈值时负责诊断与改写细则的教师模型 |
+| **`DASHSCOPE_API_KEY`** | **必填** | `sk-xxx...` | 调用阿里云百炼工作模型与教师模型的 API 密钥 |
+| **`DASHSCOPE_BASE_URL`** | 选填 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 阿里云百炼 OpenAI 兼容接口地址 |
+| **`LLM_MODEL`** | 选填 | `deepseek-v4.1-flash-1017` | 每日群聊切片推理与沙盒回测使用的工作模型 |
+| **`TEACHER_MODEL`** | 选填 | `qwen4-max` | 规则误报触发阈值时负责诊断与改写细则的教师模型 |
 | **`FEISHU_APP_ID`** | 飞书推送必填 | `cli_xxxxxxxx` | 飞书企业自建应用 App ID |
 | **`FEISHU_APP_SECRET`** | 飞书推送必填 | `...` | 飞书企业自建应用 App Secret |
 | **`FEISHU_DEFAULT_RECEIVE_ID`** | 选填 | `oc_xxxxxxxx` | 默认接收预警卡片的飞书群 `chat_id`（也可在每次请求中传 `feishu_receive_id`） |
@@ -83,7 +84,7 @@ docker compose up --build -d
 | **`SYSTEM_PROMPT.md`** | **工作模型系统提示词**：定义通用巡检方法论、工具调用规范、温度打分准则、状态变更规则以及 **11 类风险预警的 L1 宏观定义** |
 | **`Dockerfile`** | **单阶段生产容器镜像构建文件**：基于 `python:3.12-slim` 打包最小化生产运行环境 |
 | **`docker-compose.yml`** | **容器编排配置文件**：定义端口映射、环境变量注入与 `./data:/data` 数据库持久化挂载卷 |
-| **`requirements.txt`** | **Python 生产依赖清单**：仅包含 `langchain`、`langchain-google-genai`、`flask`、`psycopg[binary]`、`pyyaml`、`lark-oapi` 6 个核心运行时依赖 |
+| **`requirements.txt`** | **Python 生产依赖清单**：仅包含 `langchain`、`langchain-openai`、`flask`、`psycopg[binary]`、`pyyaml`、`lark-oapi` 6 个核心运行时依赖 |
 
 ### 2. `agent/`（每日群聊推理与长期记忆引擎）
 
@@ -110,5 +111,5 @@ docker compose up --build -d
 | 文件路径 | 核心职责说明 |
 | :--- | :--- |
 | **`rule_patrol/__init__.py`** | 导出规则巡查与回调触发入口（`run_patrol_once`、`rework_single_rule`、`trigger_rule_rework_hook`） |
-| **`rule_patrol/patrol_engine.py`** | **教师模型修规与 5 轮沙盒重试引擎**：当规则 `count <= -3` 时，提取引发误报的完整上下文交由教师模型（Gemini-4）诊断改写，生成临时沙盒 YAML 并重跑误报样本（验证误报消除）+ 随机正常样本（防回归破坏），最多重试 5 轮；全部通过则落库更新 `alert_details.yaml` 并将 `count` 归零，否则回滚保留原规则并将 `count` 归零 |
+| **`rule_patrol/patrol_engine.py`** | **教师模型修规与 5 轮沙盒重试引擎**：当规则 `count <= -3` 时，提取引发误报的完整上下文交由教师模型（`qwen4-max`）诊断改写，生成临时沙盒 YAML 并重跑误报样本（验证误报消除）+ 随机正常样本（防回归破坏），最多重试 5 轮；全部通过则落库更新 `alert_details.yaml` 并将 `count` 归零，否则回滚保留原规则并将 `count` 归零 |
 | **`rule_patrol/config.yaml`** | **巡查与教师模型配置文件**：定义触发阈值（`trigger_count: -3`、`max_count: 5`、`max_rework_attempts: 5`）、回归抽样数及教师模型的系统提示词（主干保留、抽象泛化、180 字上限三原则） |
