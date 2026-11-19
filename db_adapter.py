@@ -275,7 +275,7 @@ def save_daily_slice_run(
                 json.dumps(state_after.get("applications") or {}, ensure_ascii=False),
                 json.dumps(snap, ensure_ascii=False),
                 json.dumps(state_changes, ensure_ascii=False),
-                str(metrics.get("model_name") or os.getenv("GEMINI_MODEL", "gemini-3.5-flash")),
+                str(metrics.get("model_name") or os.getenv("LLM_MODEL", "deepseek-v4.1-flash-1017")),
                 int(metrics.get("input_tokens") or 0),
                 int(metrics.get("output_tokens") or 0),
             ],
