@@ -1,5 +1,5 @@
 langchain>=1,<2
-langchain-google-genai>=4,<5
+langchain-openai>=1,<2
 flask>=3,<4
 psycopg[binary]>=3.1
 pyyaml>=6.0
