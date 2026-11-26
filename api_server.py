@@ -18,6 +18,7 @@ from flask import Flask, jsonify, request
 
 from agent import run_single_slice
 from agent.config import MULTI_LABEL
+from agent.contracts import normalize_role
 from db_adapter import (
     DEFAULT_DB_PATH,
     connect_db,
@@ -239,10 +240,13 @@ def analyze_daily_slice():
 
     messages = payload["days"][day]
     if not isinstance(messages, list) or not messages or any(
-        not isinstance(m, dict) or not all(k in m and m[k] is not None and str(m[k]).strip() != "" for k in ("message_id", "sent_at", "role", "text"))
+        not isinstance(m, dict) or not all(k in m and m[k] is not None and str(m[k]).strip() != "" for k in ("message_id", "sent_at", "text"))
         for m in messages
     ):
-        return jsonify({"error": "payload.days[day] 必须是非空数组，且每条消息必须包含非空的 message_id、sent_at、role、text"}), 400
+        return jsonify({"error": "payload.days[day] 必须是非空数组，且每条消息必须包含非空的 message_id、sent_at、text"}), 400
+
+    for msg in messages:
+        msg["role"] = normalize_role(msg.get("role"))
 
     cid = str(payload.get("customer_id") or "")
     cname = str(body.get("customer_name") or payload.get("customer_name") or "")

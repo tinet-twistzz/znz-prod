@@ -5,10 +5,18 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# 允许的角色常量（6 大核心业务角色 + bot）
+# 允许的角色常量（6 大核心业务角色 + bot + else 未明确人员兜底）
 ALLOWED_ROLES: set[str] = {
-    "student", "parent", "sales", "advisor", "writer", "planner", "bot"
+    "student", "parent", "sales", "advisor", "writer", "planner", "bot", "else"
 }
+
+
+def normalize_role(raw: Any) -> str:
+    """将传入消息发送人角色归一化为 ALLOWED_ROLES；缺失、空值或未命中枚举时兜底为 else。"""
+    if not isinstance(raw, str):
+        return "else"
+    role = raw.strip().lower()
+    return role if role in ALLOWED_ROLES else "else"
 
 # 核心业务责任人枚举（状态机与未闭环事项白名单）
 ALLOWED_OWNERS: set[str] = {
