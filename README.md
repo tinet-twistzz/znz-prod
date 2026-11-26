@@ -46,7 +46,11 @@
   }
 }
 ```
-> **角色枚举约定（`role`）**：客户方严格映射为 `student`（学生）、`parent`（家长）；服务方严格映射为 `advisor`（售后顾问）、`sales`（销售）、`writer`（文案）、`planner`（规划师）、`bot`（系统通知/群管家）。
+> **角色枚举约定（`role`）**：
+> - 客户方：`student`（学生）、`parent`（家长）
+> - 服务方：`advisor`（售后顾问）、`sales`（销售）、`writer`（文案）、`planner`（规划师）
+> - 系统通知：`bot`（系统通知/群管家）
+> - 兜底角色：`else`（未明确人员）。当群成员无法通过内部员工表或客户表映射到上述 7 类角色时，请传 `else`；若未传、传空或传入未知角色值，服务端亦会自动兜底转为 `else`。
 
 ### 3. 数据库存储（PostgreSQL 原生对接）
 - **零成本直连企业 PostgreSQL**：全系统数据库操作已 100% 收口于 `db_adapter.py`（基于 `psycopg[binary]>=3.1`），只需配置环境变量 `DB_URL=postgresql://user:***@host:5432/dbname`，服务启动时会自动执行幂等建表（`CREATE TABLE IF NOT EXISTS`）与 `agent/alert_details.yaml` 规则台账初始化，业务研发 **0 代码改动**。

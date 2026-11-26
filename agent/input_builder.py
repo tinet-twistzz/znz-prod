@@ -5,17 +5,18 @@ from __future__ import annotations
 from typing import Any
 
 from .config import MULTI_LABEL
+from .contracts import normalize_role
 
 
 def compact_chat_message(message: dict[str, Any]) -> dict[str, Any]:
     """精简单条消息，剥离无关的来源哈希等元数据，节省输入 Token。"""
     if not isinstance(message, dict):
-        return {"message_id": "", "sent_at": "", "sender_name": "", "role": "unknown", "text": ""}
+        return {"message_id": "", "sent_at": "", "sender_name": "", "role": "else", "text": ""}
     return {
         "message_id": str(message.get("message_id") or ""),
         "sent_at": str(message.get("sent_at") or ""),
         "sender_name": str(message.get("sender_name") or ""),
-        "role": str(message.get("role") or "unknown"),
+        "role": normalize_role(message.get("role")),
         "text": str(message.get("text") or ""),
     }
 
