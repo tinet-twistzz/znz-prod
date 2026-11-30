@@ -1,4 +1,4 @@
-"""规则回调 Hook 触发、教师模型（gemini-4-argon, thinking_level=high）审查修改与最多 5 轮沙盒重试引擎。"""
+"""规则回调 Hook 触发、教师模型（qwen4-max, thinking_level=high）审查修改与最多 5 轮沙盒重试引擎。"""
 
 from __future__ import annotations
 
@@ -15,11 +15,18 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 import yaml
 
 from agent import run_single_slice
-from agent.config import DEFAULT_TIMEOUT, is_transient_model_error, load_agent_env
+from agent.config import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_TEACHER_MODEL,
+    DEFAULT_TIMEOUT,
+    is_transient_model_error,
+    load_agent_base_url,
+    load_agent_env,
+)
 from agent.runner import parse_json, response_text
 from db_adapter import (
     ALERT_TYPE_ORDER,
@@ -107,7 +114,7 @@ def verify_candidate_yaml(
 ) -> dict[str, Any]:
     """在沙盒 YAML 上运行子模型，返回原误报案例与随机非误报抽检案例的【修改前 vs 修改后】对比结果。"""
     v_cfg = config.get("verification") or {}
-    eval_model = str(os.getenv("GEMINI_MODEL") or v_cfg.get("eval_model") or "gemini-3.5-flash").strip()
+    eval_model = str(os.getenv("LLM_MODEL") or v_cfg.get("eval_model") or DEFAULT_LLM_MODEL).strip()
     random_count = int(v_cfg.get("random_sample_count", 3))
     seed = int(v_cfg.get("random_seed", 42))
 
@@ -264,11 +271,11 @@ def invoke_teacher_review(
     attempt_no: int = 1,
     rework_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
-    """调用教师模型（gemini-4-argon, 默认 thinking_level='high'）修改目标规则条例。"""
+    """调用教师模型（默认 qwen4-max, thinking_level='high'）修改目标规则条例。"""
     t_cfg = config.get("teacher_model") or {}
     thresh_cfg = config.get("thresholds") or {}
     max_rework = max(1, int(thresh_cfg.get("max_rework_attempts", 5)))
-    model_name = str(os.getenv("TEACHER_MODEL") or t_cfg.get("model_name") or "gemini-4-argon").strip()
+    model_name = str(os.getenv("TEACHER_MODEL") or t_cfg.get("model_name") or DEFAULT_TEACHER_MODEL).strip()
     thinking_level = str(t_cfg.get("thinking_level") or "high").strip()
     temperature = float(t_cfg.get("temperature", 0.2))
     sys_prompt = (
@@ -315,16 +322,23 @@ def invoke_teacher_review(
     user_prompt = user_tpl.format(**fmt_kwargs)
 
     api_key, _ = load_agent_env()
+    base_url = load_agent_base_url()
     llm_kwargs: dict[str, Any] = {
         "api_key": api_key,
+        "base_url": base_url,
         "model": model_name,
         "temperature": temperature,
-        "request_timeout": DEFAULT_TIMEOUT,
-        "retries": 0,
+        "timeout": DEFAULT_TIMEOUT,
+        "max_retries": 0,
     }
-    if "gemini-3" in model_name or "gemini-4" in model_name:
-        llm_kwargs["thinking_level"] = thinking_level
-    llm = ChatGoogleGenerativeAI(**llm_kwargs)
+    lower_model = model_name.lower()
+    if thinking_level:
+        if "qwen" in lower_model:
+            llm_kwargs["extra_body"] = {"enable_thinking": True}
+            llm_kwargs["reasoning_effort"] = thinking_level
+        elif "deepseek" in lower_model:
+            llm_kwargs["extra_body"] = {"enable_thinking": True}
+    llm = ChatOpenAI(**llm_kwargs)
 
     resp: Any = None
     for retry_idx in range(3):

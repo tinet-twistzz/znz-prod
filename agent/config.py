@@ -7,15 +7,23 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import httpx
-from google.genai import errors as genai_errors
+
+try:
+    import openai
+except ImportError:  # pragma: no cover
+    openai = None
 
 
 ROOT = Path(__file__).resolve().parent.parent
 
+DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_LLM_MODEL = "deepseek-v4.1-flash-1017"
+DEFAULT_TEACHER_MODEL = "qwen4-max"
 DEFAULT_TEMPERATURE = 0.2
-DEFAULT_MAX_TOKENS = 32768
+DEFAULT_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "32768"))
 DEFAULT_TIMEOUT = 300
 MULTI_LABEL = os.getenv("MULTI_LABEL", "false").strip().lower() in {"1", "true", "yes"}
+LLM_ENABLE_THINKING = os.getenv("LLM_ENABLE_THINKING", "false").strip().lower() in {"1", "true", "yes"}
 
 _TRANSIENT_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 MODEL_OVERRIDE_VAR: ContextVar[str | None] = ContextVar("MODEL_OVERRIDE_VAR", default=None)
@@ -23,7 +31,7 @@ MODEL_OVERRIDE_VAR: ContextVar[str | None] = ContextVar("MODEL_OVERRIDE_VAR", de
 
 @lru_cache(maxsize=1)
 def _load_base_env() -> tuple[str, str]:
-    """优先从项目本地环境加载 Gemini API Key 和模型配置。"""
+    """优先从项目本地环境加载阿里云百炼（OpenAI 兼容接口）API Key 和模型配置。"""
     # 优先查找项目根目录下的 .env.local 或 .env
     for candidate in (ROOT / ".env.local", ROOT / ".env", ROOT.parent.parent / ".env.local", ROOT.parent.parent / ".env"):
         if candidate.exists():
@@ -34,16 +42,21 @@ def _load_base_env() -> tuple[str, str]:
                 key, value = line.split("=", 1)
                 os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API")
-    model_name = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash"
+    api_key = (os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    model_name = (os.getenv("LLM_MODEL") or DEFAULT_LLM_MODEL).strip()
     if not api_key:
-        raise RuntimeError("未配置 GEMINI_API_KEY 或 GEMINI_API 环境变量")
+        raise RuntimeError("未配置 DASHSCOPE_API_KEY 或 OPENAI_API_KEY 环境变量")
     return api_key, model_name
 
 
 def load_agent_env() -> tuple[str, str]:
     api_key, base_model = _load_base_env()
     return api_key, MODEL_OVERRIDE_VAR.get() or base_model
+
+
+def load_agent_base_url() -> str:
+    _load_base_env()
+    return (os.getenv("DASHSCOPE_BASE_URL") or os.getenv("OPENAI_BASE_URL") or DEFAULT_BASE_URL).strip()
 
 
 load_agent_env.cache_info = _load_base_env.cache_info  # type: ignore[attr-defined]
@@ -54,15 +67,26 @@ def is_transient_model_error(exc: BaseException) -> bool:
     """判断模型调用失败是否属于瞬时网络/限流/服务端问题，值得原样退避重试。"""
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, httpx.NetworkError)):
         return True
-    if isinstance(exc, genai_errors.ServerError):
-        return True
-    if isinstance(exc, (genai_errors.ClientError, genai_errors.APIError)):
-        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-        if code in _TRANSIENT_STATUS_CODES:
+    if openai is not None:
+        if isinstance(
+            exc,
+            (
+                openai.APITimeoutError,
+                openai.APIConnectionError,
+                openai.RateLimitError,
+                openai.InternalServerError,
+            ),
+        ):
             return True
+        if isinstance(exc, openai.APIStatusError) and getattr(exc, "status_code", None) in _TRANSIENT_STATUS_CODES:
+            return True
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if code in _TRANSIENT_STATUS_CODES:
+        return True
 
     transient_markers = (
         " 429 ", " 500 ", " 502 ", " 503 ", " 504 ",
-        "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "timed out", "SSL", "EOF",
+        "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "timed out",
+        "APIConnectionError", "APITimeoutError", "RateLimitError", "SSL", "EOF",
     )
     return any(marker in str(exc) for marker in transient_markers)
