@@ -17,12 +17,12 @@ verification:
   # 每次修改规则后，除必须重跑引起 count 到达触发阈值的原误报案例外，额外从线上随机抽取的未被设为误报的案例数量
   random_sample_count: 3
   # 回归验证推理所使用的子模型
-  eval_model: "gemini-3.5-flash"
+  eval_model: "deepseek-v4.1-flash-1017"
   random_seed: 42
 
 teacher_model:
-  model_name: "gemini-4-argon"
-  # Gemini-4 思考强度默认配置为 high
+  model_name: "qwen4-max"
+  # 教师模型思考强度默认配置为 high（支持思考模式的千问/DeepSeek模型将自动启用）
   thinking_level: "high"
   temperature: 0.2
   system_prompt: |

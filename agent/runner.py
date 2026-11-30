@@ -11,17 +11,23 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from langchain.agents import create_agent
-from langchain.agents.structured_output import StructuredOutputValidationError
+try:
+    from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
+except ImportError:  # pragma: no cover
+    from langchain.agents.structured_output import StructuredOutputValidationError
+    ToolStrategy = None  # type: ignore[assignment]
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 
 from .config import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TEMPERATURE,
     DEFAULT_TIMEOUT,
+    LLM_ENABLE_THINKING,
     MODEL_OVERRIDE_VAR,
     MULTI_LABEL,
     is_transient_model_error,
+    load_agent_base_url,
     load_agent_env,
 )
 from .input_builder import build_rolling_input
@@ -109,24 +115,34 @@ def invoke_rolling_with_metrics(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """核心流水线驱动：带正交检索工具、受控 ReAct 熔断与语法自愈的滚动分析。"""
     api_key, model_name = load_agent_env()
-    llm = ChatGoogleGenerativeAI(
-        api_key=api_key,
-        model=model_name,
-        temperature=DEFAULT_TEMPERATURE,
-        max_output_tokens=DEFAULT_MAX_TOKENS,
-        request_timeout=DEFAULT_TIMEOUT,
-        retries=0,
-    )
+    base_url = load_agent_base_url()
+    extra_body: dict[str, Any] = {}
+    lower_model = model_name.lower()
+    if "deepseek" in lower_model or "qwen" in lower_model:
+        extra_body["enable_thinking"] = LLM_ENABLE_THINKING
+    llm_kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model_name,
+        "temperature": DEFAULT_TEMPERATURE,
+        "max_tokens": DEFAULT_MAX_TOKENS,
+        "timeout": DEFAULT_TIMEOUT,
+        "max_retries": 0,
+    }
+    if extra_body:
+        llm_kwargs["extra_body"] = extra_body
+    llm = ChatOpenAI(**llm_kwargs)
 
     tools = build_customer_tools(payload, prior_snapshots, day) if enable_tools else []
     system_prompt_text = get_system_prompt()
 
     # 创建 LangChain Agent，通过 Pydantic 模型约束结构化输出
+    response_format = ToolStrategy(ModelProposalOutput) if ToolStrategy is not None else ModelProposalOutput
     agent = create_agent(
         model=llm,
         tools=tools,
         system_prompt=system_prompt_text,
-        response_format=ModelProposalOutput,
+        response_format=response_format,
     )
 
     request = build_rolling_input(day, payload, previous_snapshot, current_state, multi_label=multi_label)
@@ -242,6 +258,7 @@ def invoke_rolling_with_metrics(
         queried_alert_types.update(collected_alert_types)
 
     metrics = {
+        "model_name": model_name,
         "elapsed_seconds": round(elapsed_seconds, 3),
         "input_tokens": input_tokens if usage_found else None,
         "output_tokens": output_tokens if usage_found else None,
