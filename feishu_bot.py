@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
@@ -686,9 +686,9 @@ def save_alert_to_db(
                 INSERT INTO feishu_alert_feedback (
                     alert_id, customer_id, customer_name, group_id,
                     evaluated_at, analysis_date, types, owner,
-                    message_ids, rule_ids, supervisor_verdict, details
+                    message_ids, rule_ids, supervisor_verdict, details, feishu_message_id
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (alert_id) DO UPDATE SET
                     customer_id = EXCLUDED.customer_id,
@@ -701,7 +701,11 @@ def save_alert_to_db(
                     message_ids = EXCLUDED.message_ids,
                     rule_ids = EXCLUDED.rule_ids,
                     supervisor_verdict = EXCLUDED.supervisor_verdict,
-                    details = EXCLUDED.details
+                    details = EXCLUDED.details,
+                    feishu_message_id = COALESCE(
+                        NULLIF(EXCLUDED.feishu_message_id, ''),
+                        feishu_alert_feedback.feishu_message_id
+                    )
                 """,
                 [
                     alert_id,
@@ -716,6 +720,7 @@ def save_alert_to_db(
                     json.dumps(rule_ids_val, ensure_ascii=False) if not isinstance(rule_ids_val, str) else rule_ids_val,
                     eff_verdict,
                     str(alert_data.get("details") or ""),
+                    str(feishu_message_id or "").strip() or None,
                 ],
             )
     except Exception as exc:
@@ -847,6 +852,88 @@ def update_supervisor_verdict(
     return out_record
 
 
+def _get_dedup_config(config_path: Path | str = DEFAULT_CARD_CONFIG_PATH) -> tuple[bool, str, int]:
+    """读取飞书卡片发送防重与静音窗口配置（支持热加载）。"""
+    cfg = load_card_config(config_path)
+    d_cfg = cfg.get("dedup") or {}
+    if not isinstance(d_cfg, dict):
+        return True, "发起预警", 7
+    same_day_once = bool(d_cfg.get("same_day_once", True))
+    confirmed_verdict = str(d_cfg.get("confirmed_verdict") or "发起预警").strip()
+    raw_days = d_cfg.get("confirmed_mute_days", 7)
+    try:
+        mute_days = int(raw_days) if raw_days is not None else 7
+    except (TypeError, ValueError):
+        mute_days = 7
+    return same_day_once, confirmed_verdict, mute_days
+
+
+def check_feishu_card_suppression(
+    alert_data: dict[str, Any],
+    db_path: Path | str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> str | None:
+    """检查当前预警是否应跳过发送飞书群卡片（仍会正常落库与同步多维表格）。"""
+    customer_id = str(alert_data.get("customer_id") or "").strip()
+    analysis_date = str(alert_data.get("analysis_date") or "").strip()
+    alert_id = str(
+        alert_data.get("alert_id") or (f"{customer_id}_{analysis_date}" if customer_id and analysis_date else "")
+    ).strip()
+    same_day_once, confirmed_verdict, mute_days = _get_dedup_config(config_path)
+    if not same_day_once and mute_days == 0:
+        return None
+
+    try:
+        init_production_db(db_path)
+        with connect_db(db_path, read_only=True) as con:
+            if same_day_once and alert_id:
+                row = con.execute(
+                    "SELECT feishu_message_id, supervisor_verdict FROM feishu_alert_feedback WHERE alert_id = ?",
+                    [alert_id],
+                ).fetchone()
+                if row:
+                    existing_msg_id = str(row[0] or "").strip()
+                    existing_verdict = str(row[1] or "").strip()
+                    if existing_msg_id:
+                        return f"same_day_already_sent:{existing_msg_id}"
+                    if confirmed_verdict and existing_verdict == confirmed_verdict:
+                        return f"same_day_already_confirmed:{existing_verdict}"
+
+            if confirmed_verdict and mute_days != 0 and customer_id and analysis_date:
+                try:
+                    curr_dt = date.fromisoformat(analysis_date)
+                except ValueError:
+                    curr_dt = None
+                if curr_dt is not None:
+                    prev_row = con.execute(
+                        """
+                        SELECT analysis_date, alert_id
+                        FROM feishu_alert_feedback
+                        WHERE customer_id = ?
+                          AND supervisor_verdict = ?
+                          AND analysis_date IS NOT NULL
+                          AND analysis_date < ?
+                        ORDER BY analysis_date DESC
+                        LIMIT 1
+                        """,
+                        [customer_id, confirmed_verdict, analysis_date],
+                    ).fetchone()
+                    if prev_row and prev_row[0]:
+                        try:
+                            prev_dt = date.fromisoformat(str(prev_row[0]).strip())
+                        except ValueError:
+                            prev_dt = None
+                        if prev_dt is not None:
+                            delta_days = (curr_dt - prev_dt).days
+                            if mute_days < 0 and delta_days > 0:
+                                return f"confirmed_mute_permanent:last={prev_row[1]}"
+                            if mute_days > 0 and 0 < delta_days <= mute_days:
+                                return f"confirmed_mute_{mute_days}d:last={prev_row[1]},days_since={delta_days}"
+    except Exception as exc:
+        print(f"[Feishu Dedup] 防重检查跳过（数据库暂不可用）: {exc}", flush=True)
+    return None
+
+
 def send_alert_to_feishu(
     alert_data: dict[str, Any],
     receive_id: str,
@@ -855,12 +942,36 @@ def send_alert_to_feishu(
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
 ) -> dict[str, Any]:
     """调用飞书发送消息 API 推送交互式预警卡片，并落库到 feishu_alert_feedback。"""
+    resolved_sup = resolve_supervisor(alert_data, receive_id=receive_id, config_path=config_path)
+    enriched_alert = {**alert_data, **({"supervisor": resolved_sup} if resolved_sup else {})}
+
+    suppressed_reason = check_feishu_card_suppression(
+        enriched_alert, db_path=db_path, config_path=config_path
+    )
+    if suppressed_reason:
+        print(
+            f"[Feishu Dedup] 跳过发送飞书卡片 (alert_id={enriched_alert.get('alert_id') or ''}, reason={suppressed_reason})，仍正常落库并同步多维表格",
+            flush=True,
+        )
+        alert_id = save_alert_to_db(
+            enriched_alert, feishu_message_id="", db_path=db_path, config_path=config_path
+        )
+        return {
+            "alert_id": alert_id,
+            "feishu_message_id": "",
+            "card_sent": False,
+            "suppressed_reason": suppressed_reason,
+            "receive_id": receive_id,
+            "receive_id_type": receive_id_type,
+            "external_payload": map_internal_to_external_payload(
+                enriched_alert, config_path=config_path, receive_id=receive_id
+            ),
+        }
+
     app_id, app_secret = load_feishu_credentials()
     client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
     assert client.im is not None
 
-    resolved_sup = resolve_supervisor(alert_data, receive_id=receive_id, config_path=config_path)
-    enriched_alert = {**alert_data, **({"supervisor": resolved_sup} if resolved_sup else {})}
     card_dict = build_alert_card(enriched_alert, config_path=config_path, receive_id=receive_id)
     req = (
         CreateMessageRequest.builder()
@@ -878,11 +989,15 @@ def send_alert_to_feishu(
     if not resp.success():
         raise RuntimeError(f"飞书卡片发送失败: code={resp.code}, msg={resp.msg}")
 
-    feishu_msg_id = getattr(resp.data, "message_id", "") or ""
-    alert_id = save_alert_to_db(enriched_alert, feishu_message_id=feishu_msg_id, db_path=db_path, config_path=config_path)
+    feishu_msg_id = str(getattr(resp.data, "message_id", "") or "").strip() or "sent"
+    alert_id = save_alert_to_db(
+        enriched_alert, feishu_message_id=feishu_msg_id, db_path=db_path, config_path=config_path
+    )
     return {
         "alert_id": alert_id,
         "feishu_message_id": feishu_msg_id,
+        "card_sent": True,
+        "suppressed_reason": None,
         "receive_id": receive_id,
         "receive_id_type": receive_id_type,
         "external_payload": map_internal_to_external_payload(enriched_alert, config_path=config_path, receive_id=receive_id),
