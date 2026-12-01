@@ -67,3 +67,9 @@ callback:
       value: "误报"
       style: "danger"
       delta: -1
+
+# 4. 飞书群卡片防重复推送配置（仅跳过向飞书群发卡片，数据库与多维表格仍正常写入同步）
+dedup:
+  same_day_once: true
+  confirmed_verdict: "发起预警"
+  confirmed_mute_days: 7

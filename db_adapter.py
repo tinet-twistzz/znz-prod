@@ -179,8 +179,10 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 message_ids TEXT,
                 rule_ids TEXT,
                 supervisor_verdict VARCHAR(32),
-                details TEXT
+                details TEXT,
+                feishu_message_id VARCHAR(128)
             );
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS feishu_message_id VARCHAR(128);
             CREATE TABLE IF NOT EXISTS playbook_rules_ledger (
                 alert_type VARCHAR(64),
                 rule_id VARCHAR(64) PRIMARY KEY,
