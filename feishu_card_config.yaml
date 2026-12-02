@@ -48,9 +48,23 @@ bitable:
 callback:
   # 主管评估结果的回送字段名（可随时改为任意字段名，如 opinion / audit_result 等）
   verdict_field_name: "supervisor_verdict"
+  type_field_name: "alert_type"
+  type_label: "预警类型（可修改）"
   label: "意见"
   time_label: "评估时间"
   show_rule_ids_after_eval: true
+  type_options:
+    - "顾问专业性"
+    - "文书问题"
+    - "语言不达标"
+    - "申请策略"
+    - "拖延失联"
+    - "录取风险"
+    - "难度客户"
+    - "费用相关"
+    - "入学风险"
+    - "定校相关"
+    - "其他"
 
   # 卡片按钮列表及对 YAML 规则标签 (playbook_rules_ledger.count) 的计分影响
   # delta: 1 (发起预警 count+1) | 0 (暂不发起 count不变) | -1 (误报 count-1)

@@ -1,6 +1,6 @@
 """agent 统一对外门面与向下兼容导出。"""
 
-from .config import is_transient_model_error
+from .config import ACCESS_DENIED_MAX_RETRIES, is_access_denied_error, is_transient_model_error
 from .contracts import ALLOWED_ALERT_TYPES
 from .input_builder import (
     build_rolling_input,
@@ -18,6 +18,8 @@ from .validator import validate_model_output
 __all__ = [
     "PROMPT_VERSION",
     "ALLOWED_ALERT_TYPES",
+    "ACCESS_DENIED_MAX_RETRIES",
+    "is_access_denied_error",
     "is_transient_model_error",
     "compact_chat_message",
     "compact_evidence_ids",

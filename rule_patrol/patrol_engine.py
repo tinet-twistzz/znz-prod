@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from typing import Any
 import uuid
 from zoneinfo import ZoneInfo
@@ -20,9 +21,11 @@ import yaml
 
 from agent import run_single_slice
 from agent.config import (
+    ACCESS_DENIED_MAX_RETRIES,
     DEFAULT_LLM_MODEL,
     DEFAULT_TEACHER_MODEL,
     DEFAULT_TIMEOUT,
+    is_access_denied_error,
     is_transient_model_error,
     load_agent_base_url,
     load_agent_env,
@@ -290,6 +293,12 @@ def invoke_teacher_review(
         {
             "customer_id": c["cid"],
             "date": c["day"],
+            "supervisor_verdict": c.get("supervisor_verdict") or "误报",
+            **(
+                {"supervisor_corrected_types": c["supervisor_corrected_types"]}
+                if c.get("supervisor_corrected_types")
+                else {}
+            ),
             "initial_student_rolling_input": c.get("initial_student_rolling_input")
             or {
                 "day_summary": c.get("day_summary", ""),
@@ -341,15 +350,25 @@ def invoke_teacher_review(
     llm = ChatOpenAI(**llm_kwargs)
 
     resp: Any = None
-    for retry_idx in range(3):
+    transient_retries = 0
+    access_denied_retries = 0
+    while True:
         try:
             resp = llm.invoke([SystemMessage(content=sys_prompt), HumanMessage(content=user_prompt)])
             break
         except Exception as exc:
-            if retry_idx >= 2 or not is_transient_model_error(exc):
+            if is_access_denied_error(exc):
+                if access_denied_retries >= ACCESS_DENIED_MAX_RETRIES:
+                    raise
+                access_denied_retries += 1
+                time.sleep(2 * access_denied_retries)
+            elif is_transient_model_error(exc):
+                if transient_retries >= 2:
+                    raise
+                transient_retries += 1
+                time.sleep(2 * transient_retries)
+            else:
                 raise
-            import time
-            time.sleep(2 * (retry_idx + 1))
     raw_text = response_text(resp)
 
     try:
@@ -391,7 +410,7 @@ def rework_rule_by_hook(
                 """
                 SELECT rule_id, alert_type, content, COALESCE(count, 0), COALESCE(source_cust_ids, '[]')
                 FROM playbook_rules_ledger
-                WHERE rule_id = ?
+                WHERE rule_id = %s
                 """,
                 [str(rule_id)],
             ).fetchone()
@@ -457,7 +476,7 @@ def rework_rule_by_hook(
             final_status = "APPLIED"
             with connect_db(db_path) as con:
                 con.execute(
-                    "UPDATE playbook_rules_ledger SET content = ?, count = ?, source_cust_ids = '[]' WHERE rule_id = ?",
+                    "UPDATE playbook_rules_ledger SET content = %s, count = %s, source_cust_ids = '[]' WHERE rule_id = %s",
                     [new_content, reset_count, rid],
                 )
             render_yaml_from_db(db_path, yaml_path)
@@ -475,7 +494,7 @@ def rework_rule_by_hook(
             final_status = "REJECTED_ROLLED_BACK"
             with connect_db(db_path) as con:
                 con.execute(
-                    "UPDATE playbook_rules_ledger SET count = ?, source_cust_ids = '[]' WHERE rule_id = ?",
+                    "UPDATE playbook_rules_ledger SET count = %s, source_cust_ids = '[]' WHERE rule_id = %s",
                     [reset_count, rid],
                 )
 

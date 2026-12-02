@@ -24,7 +24,9 @@ class AlertItem(BaseModel):
         default="advisor",
         description="该风险的责任人角色（必须属于 advisor=售后, writer=文案, planner=规划师, sales=销售, student=学生, parent=家长 之一）",
     )
-    details: str = Field(description="简明可核验的预警事实、客户诉求与情绪描述")
+    details: str = Field(
+        description="两项合计尽量不超过100字的2点式预警摘要（不要重复写预警类型，用真实换行分两行）：1. 情况简述：<20~30字核心风险>\n2. 聊天内容：<40~55字关键对话摘要>"
+    )
     message_ids: list[str] = Field(description="支撑该预警的原始消息 ID 列表")
     rule_ids: list[str] = Field(
         default_factory=list,

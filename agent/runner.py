@@ -20,12 +20,14 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_openai import ChatOpenAI
 
 from .config import (
+    ACCESS_DENIED_MAX_RETRIES,
     DEFAULT_MAX_TOKENS,
     DEFAULT_TEMPERATURE,
     DEFAULT_TIMEOUT,
     LLM_ENABLE_THINKING,
     MODEL_OVERRIDE_VAR,
     MULTI_LABEL,
+    is_access_denied_error,
     is_transient_model_error,
     load_agent_base_url,
     load_agent_env,
@@ -151,20 +153,37 @@ def invoke_rolling_with_metrics(
     model_retry_count = 0
     response: dict[str, Any] = {}
 
-    # 瞬时故障有限退避重试（最多 2 次尝试）
-    for attempt in range(2):
-        try:
-            # 硬性注入 recursion_limit=10 阻断死循环（安全承载最多 3 轮工具调用）
-            response = agent.invoke(
-                {"messages": [HumanMessage(content=human_content)]},
-                config={"recursion_limit": 10},
-            )
-            break
-        except Exception as exc:
-            if attempt > 0 or not is_transient_model_error(exc):
-                raise
-            model_retry_count += 1
-            time.sleep(2)
+    def _invoke_with_retry(fn):
+        nonlocal model_retry_count
+        transient_retries = 0
+        access_denied_retries = 0
+        while True:
+            try:
+                return fn()
+            except Exception as exc:
+                if is_access_denied_error(exc):
+                    if access_denied_retries >= ACCESS_DENIED_MAX_RETRIES:
+                        raise
+                    access_denied_retries += 1
+                    model_retry_count += 1
+                    time.sleep(2 * access_denied_retries)
+                elif is_transient_model_error(exc):
+                    if transient_retries >= 1:
+                        raise
+                    transient_retries += 1
+                    model_retry_count += 1
+                    time.sleep(2)
+                else:
+                    raise
+
+    # 硬性注入 recursion_limit=10 阻断死循环（安全承载最多 3 轮工具调用）
+    # 瞬时故障默认最多重试 1 次（共 2 次尝试）；百炼 Access denied 最多重试 5 次（共 6 次尝试）
+    response = _invoke_with_retry(
+        lambda: agent.invoke(
+            {"messages": [HumanMessage(content=human_content)]},
+            config={"recursion_limit": 10},
+        )
+    )
 
     elapsed_seconds = time.perf_counter() - started
     messages = response.get("messages", [])
@@ -193,15 +212,17 @@ def invoke_rolling_with_metrics(
         except json.JSONDecodeError as parse_error:
             # 单次 JSON 语法修复自愈流水线
             repair_started = time.perf_counter()
-            repair_response = llm.invoke([
-                SystemMessage(content=JSON_REPAIR_PROMPT),
-                HumanMessage(content=(
-                    f"JSON 解析错误：{parse_error.msg}，位置 {parse_error.pos}，"
-                    f"行 {parse_error.lineno} 列 {parse_error.colno}。\n"
-                    f"错误附近内容：{final_content[max(0, parse_error.pos - 100):parse_error.pos + 100]}\n"
-                    f"待修复的完整文本如下：\n{final_content}"
-                )),
-            ])
+            repair_response = _invoke_with_retry(
+                lambda: llm.invoke([
+                    SystemMessage(content=JSON_REPAIR_PROMPT),
+                    HumanMessage(content=(
+                        f"JSON 解析错误：{parse_error.msg}，位置 {parse_error.pos}，"
+                        f"行 {parse_error.lineno} 列 {parse_error.colno}。\n"
+                        f"错误附近内容：{final_content[max(0, parse_error.pos - 100):parse_error.pos + 100]}\n"
+                        f"待修复的完整文本如下：\n{final_content}"
+                    )),
+                ])
+            )
             elapsed_seconds += time.perf_counter() - repair_started
             try:
                 result = parse_json(response_text(repair_response))

@@ -26,6 +26,7 @@ MULTI_LABEL = os.getenv("MULTI_LABEL", "false").strip().lower() in {"1", "true",
 LLM_ENABLE_THINKING = os.getenv("LLM_ENABLE_THINKING", "false").strip().lower() in {"1", "true", "yes"}
 
 _TRANSIENT_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+ACCESS_DENIED_MAX_RETRIES = 5
 MODEL_OVERRIDE_VAR: ContextVar[str | None] = ContextVar("MODEL_OVERRIDE_VAR", default=None)
 
 
@@ -63,30 +64,60 @@ load_agent_env.cache_info = _load_base_env.cache_info  # type: ignore[attr-defin
 load_agent_env.cache_clear = _load_base_env.cache_clear  # type: ignore[attr-defined]
 
 
+def _iter_exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
+def is_access_denied_error(exc: BaseException) -> bool:
+    """判断异常是否为百炼 Access denied / HTTP 403 拒绝响应。"""
+    for err in _iter_exception_chain(exc):
+        if openai is not None and isinstance(err, openai.PermissionDeniedError):
+            return True
+        code = getattr(err, "status_code", None) or getattr(err, "code", None)
+        if code == 403:
+            return True
+        text = str(err).lower()
+        if "access denied" in text or "accessdenied" in text or "access_denied" in text:
+            return True
+        body = getattr(err, "body", None)
+        if body is not None:
+            body_text = str(body).lower()
+            if "access denied" in body_text or "accessdenied" in body_text or "access_denied" in body_text:
+                return True
+    return False
+
+
 def is_transient_model_error(exc: BaseException) -> bool:
     """判断模型调用失败是否属于瞬时网络/限流/服务端问题，值得原样退避重试。"""
-    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError, httpx.NetworkError)):
-        return True
-    if openai is not None:
-        if isinstance(
-            exc,
-            (
-                openai.APITimeoutError,
-                openai.APIConnectionError,
-                openai.RateLimitError,
-                openai.InternalServerError,
-            ),
-        ):
-            return True
-        if isinstance(exc, openai.APIStatusError) and getattr(exc, "status_code", None) in _TRANSIENT_STATUS_CODES:
-            return True
-    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if code in _TRANSIENT_STATUS_CODES:
-        return True
-
     transient_markers = (
         " 429 ", " 500 ", " 502 ", " 503 ", " 504 ",
         "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "timed out",
         "APIConnectionError", "APITimeoutError", "RateLimitError", "SSL", "EOF",
     )
-    return any(marker in str(exc) for marker in transient_markers)
+    for err in _iter_exception_chain(exc):
+        if isinstance(err, (httpx.TimeoutException, httpx.TransportError, httpx.NetworkError)):
+            return True
+        if openai is not None:
+            if isinstance(
+                err,
+                (
+                    openai.APITimeoutError,
+                    openai.APIConnectionError,
+                    openai.RateLimitError,
+                    openai.InternalServerError,
+                ),
+            ):
+                return True
+            if isinstance(err, openai.APIStatusError) and getattr(err, "status_code", None) in _TRANSIENT_STATUS_CODES:
+                return True
+        code = getattr(err, "status_code", None) or getattr(err, "code", None)
+        if code in _TRANSIENT_STATUS_CODES:
+            return True
+        if any(marker in str(err) for marker in transient_markers):
+            return True
+    return False

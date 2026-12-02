@@ -28,8 +28,9 @@ DEFAULT_DB_PATH: str = (
 )
 DEFAULT_YAML_PATH = Path(os.getenv("ALERT_DETAILS_YAML_PATH", PROJECT_DIR / "agent" / "alert_details.yaml"))
 ALERT_TYPE_ORDER: tuple[str, ...] = tuple(DEFAULT_ALERT_OWNER_BY_TYPE.keys())
-_DB_LOCK = threading.RLock()
 _INITIALIZED_DBS: set[str] = set()
+_INIT_LOCK = threading.RLock()
+_SEED_LOCK = threading.RLock()
 
 
 def resolve_db_url(db_path: Path | str | None = None) -> str:
@@ -39,6 +40,7 @@ def resolve_db_url(db_path: Path | str | None = None) -> str:
 
 class _PgConnectionWrapper:
     """轻量包装 psycopg.Connection，兼容原有 con.execute / con.executemany 调用方式。"""
+    is_postgres: bool = True
 
     def __init__(self, con: psycopg.Connection[Any]) -> None:
         self._con = con
@@ -46,14 +48,15 @@ class _PgConnectionWrapper:
     def execute(self, sql: str, params: Any = None) -> psycopg.Cursor[Any]:
         norm_sql = sql.replace("ORDER BY rowid", "ORDER BY ctid")
         if params is not None:
-            norm_sql = norm_sql.replace("?", "%s")
             return self._con.execute(norm_sql, params)
         return self._con.execute(norm_sql)
 
     def executemany(self, sql: str, params_seq: Any) -> None:
-        norm_sql = sql.replace("?", "%s")
         with self._con.cursor() as cur:
-            cur.executemany(norm_sql, params_seq)
+            cur.executemany(sql, params_seq)
+
+    def transaction(self) -> Any:
+        return self._con.transaction()
 
     def close(self) -> None:
         self._con.close()
@@ -62,47 +65,53 @@ class _PgConnectionWrapper:
 @contextmanager
 def connect_db(db_path: Path | str | None = None, read_only: bool = False) -> Iterator[_PgConnectionWrapper]:
     dsn = resolve_db_url(db_path)
-    with _DB_LOCK:
-        raw_con = psycopg.connect(dsn, autocommit=True)
-        con = _PgConnectionWrapper(raw_con)
-        try:
-            yield con
-        finally:
-            con.close()
+    raw_con = psycopg.connect(
+        dsn,
+        autocommit=True,
+        connect_timeout=2,
+        options="-c statement_timeout=10000",
+    )
+    con = _PgConnectionWrapper(raw_con)
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def seed_playbook_from_yaml(db_path: Path | str | None = None, yaml_path: Path | str | None = None) -> int:
     ypath = Path(yaml_path or DEFAULT_YAML_PATH)
     items = yaml.safe_load(ypath.read_text(encoding="utf-8"))
-    with connect_db(db_path) as con:
-        existing = {
-            str(r[0]): (int(r[1] or 0), str(r[2] or "[]"))
-            for r in con.execute(
-                "SELECT rule_id, count, source_cust_ids FROM playbook_rules_ledger"
-            ).fetchall()
-        }
-        rule_rows = []
-        for item in items:
-            atype = item["type"].strip()
-            for raw_ln in item["details"].strip().splitlines():
-                m = re.match(r"^-\s*\[([^\[\]]+)\]\s*(.+)$", raw_ln.strip())
-                if m:
-                    rid, content = m.group(1).strip(), m.group(2).strip()
-                    cnt, sids = existing.get(rid, (0, "[]"))
-                    rule_rows.append((atype, rid, content, cnt, sids))
-        con.execute("DELETE FROM playbook_rules_ledger")
-        con.executemany(
-            """
-            INSERT INTO playbook_rules_ledger (alert_type, rule_id, content, count, source_cust_ids)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (rule_id) DO UPDATE SET
-                alert_type = EXCLUDED.alert_type,
-                content = EXCLUDED.content,
-                count = EXCLUDED.count,
-                source_cust_ids = EXCLUDED.source_cust_ids
-            """,
-            rule_rows,
-        )
+    with _SEED_LOCK:
+        with connect_db(db_path) as con:
+            with con.transaction():
+                existing = {
+                    str(r[0]): (int(r[1] or 0), str(r[2] or "[]"))
+                    for r in con.execute(
+                        "SELECT rule_id, count, source_cust_ids FROM playbook_rules_ledger FOR UPDATE"
+                    ).fetchall()
+                }
+                rule_rows = []
+                for item in items:
+                    atype = item["type"].strip()
+                    for raw_ln in item["details"].strip().splitlines():
+                        m = re.match(r"^-\s*\[([^\[\]]+)\]\s*(.+)$", raw_ln.strip())
+                        if m:
+                            rid, content = m.group(1).strip(), m.group(2).strip()
+                            cnt, sids = existing.get(rid, (0, "[]"))
+                            rule_rows.append((atype, rid, content, cnt, sids))
+                con.execute("DELETE FROM playbook_rules_ledger")
+                con.executemany(
+                    """
+                    INSERT INTO playbook_rules_ledger (alert_type, rule_id, content, count, source_cust_ids)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (rule_id) DO UPDATE SET
+                        alert_type = EXCLUDED.alert_type,
+                        content = EXCLUDED.content,
+                        count = EXCLUDED.count,
+                        source_cust_ids = EXCLUDED.source_cust_ids
+                    """,
+                    rule_rows,
+                )
     return len(rule_rows)
 
 
@@ -132,7 +141,8 @@ def render_yaml_from_db(db_path: Path | str | None = None, out_yaml_path: Path |
         for atype, rules in by_type.items()
         if rules
     ) + "\n"
-    ypath.write_text(rendered, encoding="utf-8")
+    with _SEED_LOCK:
+        ypath.write_text(rendered, encoding="utf-8")
     return rendered
 
 
@@ -140,10 +150,13 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
     target = resolve_db_url(db_path)
     if target in _INITIALIZED_DBS:
         return
-    ypath = Path(yaml_path or DEFAULT_YAML_PATH)
-    with connect_db(target) as con:
-        con.execute(
-            """
+    with _INIT_LOCK:
+        if target in _INITIALIZED_DBS:
+            return
+        ypath = Path(yaml_path or DEFAULT_YAML_PATH)
+        with connect_db(target) as con:
+            con.execute(
+                """
             CREATE TABLE IF NOT EXISTS chat_messages_store (
                 id_cust VARCHAR(64) NOT NULL,
                 cname_cust VARCHAR(128),
@@ -175,14 +188,18 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 evaluated_at VARCHAR(32),
                 analysis_date VARCHAR(10),
                 types TEXT,
+                original_types TEXT,
                 owner VARCHAR(32),
                 message_ids TEXT,
                 rule_ids TEXT,
                 supervisor_verdict VARCHAR(32),
+                applied_score_delta INTEGER,
                 details TEXT,
                 feishu_message_id VARCHAR(128)
             );
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS feishu_message_id VARCHAR(128);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS original_types TEXT;
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS applied_score_delta INTEGER;
             CREATE TABLE IF NOT EXISTS playbook_rules_ledger (
                 alert_type VARCHAR(64),
                 rule_id VARCHAR(64) PRIMARY KEY,
@@ -203,14 +220,14 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 created_at VARCHAR(32)
             );
             """
-        )
-        cnt = con.execute("SELECT COUNT(*) FROM playbook_rules_ledger").fetchone()
-        need_seed = not cnt or int(cnt[0] or 0) == 0
-    if need_seed and ypath.exists():
-        seed_playbook_from_yaml(target, ypath)
-    elif not need_seed:
-        render_yaml_from_db(target, ypath)
-    _INITIALIZED_DBS.add(target)
+            )
+            cnt = con.execute("SELECT COUNT(*) FROM playbook_rules_ledger").fetchone()
+            need_seed = not cnt or int(cnt[0] or 0) == 0
+        if need_seed and ypath.exists():
+            seed_playbook_from_yaml(target, ypath)
+        elif not need_seed:
+            render_yaml_from_db(target, ypath)
+        _INITIALIZED_DBS.add(target)
 
 
 # ==============================================================================
@@ -316,7 +333,7 @@ def _reconstruct_state_and_priors(
         """
         SELECT snapshot_json
         FROM eval_slice_runs
-        WHERE id_cust = ? AND analysis_date < ?
+        WHERE id_cust = %s AND analysis_date < %s
         ORDER BY analysis_date ASC
         """,
         [str(cid), str(adate)],
@@ -327,7 +344,7 @@ def _reconstruct_state_and_priors(
             """
             SELECT analysis_date, temperature, profile_json, items_json, applications_json
             FROM eval_slice_runs
-            WHERE id_cust = ? AND analysis_date < ?
+            WHERE id_cust = %s AND analysis_date < %s
             ORDER BY analysis_date DESC
             LIMIT 1
             """,
@@ -381,7 +398,7 @@ def load_customer_context_before_day(
             """
             SELECT analysis_date, messages_json
             FROM chat_messages_store
-            WHERE id_cust = ? AND analysis_date < ?
+            WHERE id_cust = %s AND analysis_date < %s
             ORDER BY analysis_date ASC
             """,
             [str(cid), str(adate)],
@@ -393,13 +410,34 @@ def load_customer_context_before_day(
     return past_days, state_before_obj, priors
 
 
+def _load_customer_payload_with_con(con: _PgConnectionWrapper, cid: str) -> dict[str, Any] | None:
+    rows = con.execute(
+        "SELECT group_id, analysis_date, messages_json FROM chat_messages_store WHERE id_cust = %s ORDER BY analysis_date",
+        [str(cid)],
+    ).fetchall()
+    if not rows:
+        return None
+    days_payload: dict[str, list[dict[str, Any]]] = {}
+    group_id = str(rows[-1][0] or "")
+    for _gid, adate, m_json in rows:
+        days_payload[str(adate)] = json.loads(m_json) if m_json else []
+    return {
+        "schema_version": "daily_chat.v1",
+        "customer_id": str(cid),
+        "group_id": group_id,
+        "day_count": len(days_payload),
+        "message_count": sum(len(v) for v in days_payload.values()),
+        "days": days_payload,
+    }
+
+
 def load_harmful_cases_for_rule(
     rule_id: str,
     alert_type: str,
     source_cust_ids: str | list[str],
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
-    """当规则 count 达到阈值触发 Hook 时，从单一数据库中直接提取引起该误报的完整上下文。"""
+    """当规则 count 达到阈值触发 Hook 时，从单一数据库中直接提取引起该扣分（误报或改类型）的完整上下文。"""
     src_ids = (
         [str(x).strip() for x in json.loads(source_cust_ids or "[]") if str(x).strip()]
         if isinstance(source_cust_ids, str)
@@ -415,10 +453,10 @@ def load_harmful_cases_for_rule(
                 SELECT alert_id, customer_id, customer_name, analysis_date, types, details,
                        message_ids, rule_ids, supervisor_verdict
                 FROM feishu_alert_feedback
-                WHERE supervisor_verdict = '误报'
+                WHERE (supervisor_verdict = '误报' OR alert_id IN ({placeholders}))
                   AND (strpos(COALESCE(rule_ids, ''), %s) > 0 OR alert_id IN ({placeholders}))
             """
-            params: list[Any] = [rule_id, *src_ids]
+            params: list[Any] = [*src_ids, rule_id, *src_ids]
         else:
             sql = """
                 SELECT alert_id, customer_id, customer_name, analysis_date, types, details,
@@ -430,7 +468,7 @@ def load_harmful_cases_for_rule(
             params = [rule_id]
         fb_rows = con.execute(sql, params).fetchall()
         for aid, cid, cname, adate, types_str, det, mids_str, rids_str, verdict in fb_rows:
-            if verdict != "误报":
+            if verdict != "误报" and str(aid) not in src_ids:
                 continue
             rids = [str(x).strip() for x in (json.loads(rids_str) if rids_str else []) if str(x).strip()]
             if not (rule_id in rids or (not rids and str(aid) in src_ids)):
@@ -459,7 +497,7 @@ def load_harmful_cases_for_rule(
                 continue
             seen_keys.add(key)
             c_row = con.execute(
-                "SELECT messages_json FROM chat_messages_store WHERE id_cust = ? AND analysis_date = ?",
+                "SELECT messages_json FROM chat_messages_store WHERE id_cust = %s AND analysis_date = %s",
                 [str(cid), str(adate)],
             ).fetchone()
             day_msgs = json.loads(c_row[0]) if c_row and c_row[0] else []
@@ -478,7 +516,7 @@ def load_harmful_cases_for_rule(
                 if isinstance(snap_alert, dict)
                 else []
             )
-            pred_types = fb_types or snap_types or ([str(alert_type)] if alert_type else [])
+            pred_types = snap_types or fb_types or ([str(alert_type)] if alert_type else [])
             primary_pred_type = pred_types[0] if pred_types else str(alert_type or "")
             is_multi_label = len(fb_types) > 1 or len(snap_types) > 1
             snap_mids = (
@@ -489,7 +527,7 @@ def load_harmful_cases_for_rule(
             snap_summary = str(snap_obj.get("summary") or "") if isinstance(snap_obj, dict) else ""
             cid_str = str(cid)
             if cid_str not in payload_cache:
-                payload_cache[cid_str] = load_customer_payload(cid_str, db_path=db_path)
+                payload_cache[cid_str] = _load_customer_payload_with_con(con, cid_str)
             payload = payload_cache[cid_str]
             ev_ids = set(json.loads(mids_str or "[]") or snap_mids)
             all_cand_msgs = (
@@ -511,6 +549,8 @@ def load_harmful_cases_for_rule(
                     "day": str(adate),
                     "predicted_type": primary_pred_type,
                     "predicted_types": pred_types,
+                    "supervisor_corrected_types": fb_types if fb_types and fb_types != snap_types else [],
+                    "supervisor_verdict": str(verdict or ""),
                     "predicted_details": str(det or (snap_alert.get("details") if isinstance(snap_alert, dict) else "") or ""),
                     "multi_label": is_multi_label,
                     "day_summary": snap_summary,
@@ -544,6 +584,7 @@ def load_random_verification_slices(
             LEFT JOIN feishu_alert_feedback f
               ON f.customer_id = s.id_cust AND f.analysis_date = s.analysis_date
             WHERE COALESCE(f.supervisor_verdict, '') != '误报'
+              AND COALESCE(f.applied_score_delta, 0) >= 0
             ORDER BY s.analysis_date DESC, s.id_cust DESC
             LIMIT 200
             """
