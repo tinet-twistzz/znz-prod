@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-PROMPT_VERSION = "progressive.v4.2.temperature_calibration.strict_state_ids"
+PROMPT_VERSION = "progressive.v4.4.no_forced_backfill_temp60"
 
 _PROMPT_PATH = Path(__file__).resolve().parent.parent / "SYSTEM_PROMPT.md"
 

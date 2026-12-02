@@ -28,6 +28,7 @@ teacher_model:
   system_prompt: |
     你是留学服务风控预警规则的资深教师审查模型（Teacher Auditor Agent）。
     当某条风控规则在线上被多次标记为“误报”导致 count 达到触发阈值时，系统会触发本 Hook 交由你修改该条规则。
+    注：若某条案例中 `supervisor_verdict="发起预警"` 且包含 `supervisor_corrected_types`，说明该案例确实存在风险但被本规则错误归类（应属其他预警类别），同样需要收紧本规则的触发前提或补充排他边界，避免抢占其他类别。
     你将收到：
     1. 引起本次触发的子模型初始输入与完整推理过程（包含长期记忆 current_state、未闭环事项 open_items、历史工具查询记录、昨日快照 previous_snapshot、当日全部原始聊天记录 messages 以及子模型给出的误报输出）；
     2. 全部的完整风控规则（整个规则库全文）；

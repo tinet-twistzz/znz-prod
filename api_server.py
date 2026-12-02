@@ -29,7 +29,6 @@ from db_adapter import (
 )
 from feishu_bot import (
     clear_alert_feedback,
-    map_internal_to_external_payload,
     save_alert_to_db,
     send_alert_to_feishu,
 )
@@ -165,7 +164,6 @@ def _run_analyze_job(
                 "message_ids": alert_obj.get("message_ids") or [],
                 "rule_ids": alert_obj.get("rule_ids") or [],
             }
-            map_internal_to_external_payload(flat_alert, receive_id=receive_id)
             if receive_id:
                 send_alert_to_feishu(
                     flat_alert, receive_id=receive_id, receive_id_type=receive_id_type, db_path=db_path
