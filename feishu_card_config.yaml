@@ -23,16 +23,19 @@ push_fields:
     source_key: "owner"
     external_key: "owner"
     format: "role_cn"
-  - label: "主管"
-    source_key: "supervisor"
-    external_key: "supervisor"
+  - label: "售后"
+    fallback_label: "主管"
+    source_key: "advisor"
+    fallback_source_key: "supervisor"
+    external_key: "advisor"
+    fallback_external_key: "supervisor"
     format: "feishu_at"
     default_value: ""
   - label: "预警细节"
     source_key: "details"
     external_key: "details"
 
-# 飞书预警群 (chat_id) 与对应负责主管邮箱映射（推送至对应群时自动填充 supervisor 并在卡片中 @ 该主管）
+# 飞书预警群 (chat_id) 与对应负责主管邮箱映射（当请求未传入 advisor 时，兜底在卡片中 @ 该群对应主管）
 chat_supervisors: {}
   # 示例配置：按飞书群 chat_id 映射负责主管邮箱或 open_id
   # oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: "supervisor1@example.com"

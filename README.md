@@ -29,6 +29,7 @@
   "day": "2026-05-06",
   "customer_name": "李同学",
   "feishu_receive_id": "oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "advisor": "advisor@example.com",
   "payload": {
     "customer_id": "cust_1001",
     "group_id": "grp_01",
@@ -46,6 +47,8 @@
   }
 }
 ```
+> **`advisor` 字段说明**：选填，传入对应售后的飞书注册邮箱（或飞书 `open_id`），用于飞书预警卡片自动 `@` 对应售后；若未传或为空，将自动兜底按 `feishu_card_config.yaml` 中 `chat_supervisors` 配置 `@` 该飞书群聊对应的主管。
+>
 > **角色枚举约定（`role`）**：
 > - 客户方：`student`（学生）、`parent`（家长）
 > - 服务方：`advisor`（售后顾问）、`sales`（销售）、`writer`（文案）、`planner`（规划师）

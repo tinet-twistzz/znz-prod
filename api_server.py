@@ -97,7 +97,7 @@ def _run_analyze_job(
     raw_priors: list[dict[str, Any]] | None,
     enable_tools: bool,
     multi_label: bool,
-    supervisor: str,
+    advisor: str,
     receive_id: str,
     receive_id_type: str,
     db_path: str,
@@ -159,7 +159,7 @@ def _run_analyze_job(
                 "analysis_date": day,
                 "types": alert_obj.get("types") or [],
                 "owner": alert_obj.get("owner") or "advisor",
-                "supervisor": supervisor,
+                "advisor": advisor,
                 "details": alert_obj.get("details") or "",
                 "message_ids": alert_obj.get("message_ids") or [],
                 "rule_ids": alert_obj.get("rule_ids") or [],
@@ -251,7 +251,7 @@ def analyze_daily_slice():
     group_id = str(payload.get("group_id") or "")
     enable_tools = bool(body.get("enable_tools", True))
     multi_label = bool(body["multi_label"]) if "multi_label" in body else MULTI_LABEL
-    supervisor = str(body.get("supervisor") or payload.get("supervisor") or "").strip()
+    advisor = str(body.get("advisor") or payload.get("advisor") or "").strip()
     receive_id = str(body.get("feishu_receive_id") or os.environ.get("FEISHU_DEFAULT_RECEIVE_ID") or "").strip()
     receive_id_type = str(body.get("feishu_receive_id_type") or "chat_id").strip()
 
@@ -267,7 +267,7 @@ def analyze_daily_slice():
         raw_priors=raw_priors,
         enable_tools=enable_tools,
         multi_label=multi_label,
-        supervisor=supervisor,
+        advisor=advisor,
         receive_id=receive_id,
         receive_id_type=receive_id_type,
         db_path=db_path,
