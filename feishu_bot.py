@@ -152,19 +152,22 @@ def _format_field_value(raw_val: Any, fmt: str | None = None, for_card: bool = F
     return str(raw_val)
 
 
-def resolve_supervisor(
+def resolve_at_target(
     alert_data: dict[str, Any],
     receive_id: str | None = None,
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
-) -> str:
-    """根据显式传入的 supervisor 或飞书群 chat_supervisors 映射解析对应主管标识。"""
-    explicit = str(alert_data.get("supervisor") or "").strip()
-    if explicit:
-        return explicit
+) -> tuple[str, str]:
+    """解析卡片 @ 提醒目标：优先使用显式传入的 advisor，未传时兜底使用飞书群 chat_supervisors 主管映射。"""
+    explicit_advisor = str(alert_data.get("advisor") or "").strip()
+    if explicit_advisor:
+        return "advisor", explicit_advisor
+    explicit_supervisor = str(alert_data.get("supervisor") or "").strip()
+    if explicit_supervisor:
+        return "supervisor", explicit_supervisor
     cfg = load_card_config(config_path)
-    chat_map = cfg.get("chat_supervisors") or {}
+    chat_map = cfg.get("chat_supervisors") or cfg.get("chat_advisors") or {}
     if not isinstance(chat_map, dict):
-        return ""
+        return "", ""
     for candidate in (
         receive_id,
         alert_data.get("receive_id"),
@@ -174,8 +177,35 @@ def resolve_supervisor(
     ):
         key = str(candidate or "").strip()
         if key and key in chat_map and chat_map[key]:
-            return str(chat_map[key]).strip()
-    return ""
+            return "supervisor", str(chat_map[key]).strip()
+    return "", ""
+
+
+def resolve_supervisor(
+    alert_data: dict[str, Any],
+    receive_id: str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> str:
+    """返回解析后的 @ 提醒目标标识（优先 advisor，未传则兜底群聊主管）。"""
+    _, target = resolve_at_target(alert_data, receive_id=receive_id, config_path=config_path)
+    return target
+
+
+def _enrich_at_target(
+    alert_data: dict[str, Any],
+    receive_id: str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> tuple[dict[str, Any], str, str]:
+    role_key, target = resolve_at_target(alert_data, receive_id=receive_id, config_path=config_path)
+    enriched = dict(alert_data)
+    if role_key == "advisor" and target:
+        enriched["advisor"] = target
+        enriched.pop("supervisor", None)
+    elif role_key == "supervisor" and target:
+        enriched["supervisor"] = target
+        if not str(enriched.get("advisor") or "").strip():
+            enriched.pop("advisor", None)
+    return enriched, role_key, target
 
 
 def map_internal_to_external_payload(
@@ -185,21 +215,29 @@ def map_internal_to_external_payload(
 ) -> dict[str, Any]:
     """根据 feishu_card_config.yaml 将主系统内部字段映射为对外推送的单层扁平字典。"""
     cfg = load_card_config(config_path)
-    resolved_sup = resolve_supervisor(internal_alert, receive_id=receive_id, config_path=config_path)
-    enriched = {**internal_alert, **({"supervisor": resolved_sup} if resolved_sup else {})}
+    enriched, _, _ = _enrich_at_target(internal_alert, receive_id=receive_id, config_path=config_path)
     out: dict[str, Any] = {}
     for field_spec in cfg.get("push_fields", []):
         if not isinstance(field_spec, dict):
             continue
         source_key = str(field_spec.get("source_key") or "").strip()
+        fallback_source_key = str(field_spec.get("fallback_source_key") or "").strip()
         external_key = str(field_spec.get("external_key") or source_key or field_spec.get("label") or "").strip()
+        fallback_external_key = str(field_spec.get("fallback_external_key") or "").strip()
         default_val = field_spec.get("default_value", "")
         fmt = field_spec.get("format")
         raw_val = enriched.get(source_key, default_val) if source_key else default_val
+        out_key = external_key
+        if (raw_val is None or str(raw_val).strip() == "") and fallback_source_key:
+            fb_val = enriched.get(fallback_source_key)
+            if fb_val is not None and str(fb_val).strip() != "":
+                raw_val = fb_val
+                if fallback_external_key:
+                    out_key = fallback_external_key
         if source_key == "types":
             raw_val = _parse_json_or_list(raw_val)
-        if external_key:
-            out[external_key] = _format_field_value(raw_val, fmt, for_card=False) if fmt else raw_val
+        if out_key:
+            out[out_key] = _format_field_value(raw_val, fmt, for_card=False) if fmt else raw_val
     return out
 
 
@@ -215,8 +253,7 @@ def build_alert_card(
     header_cfg = cfg.get("card_header") or {}
     cb_cfg = cfg.get("callback") or {}
 
-    resolved_sup = resolve_supervisor(alert_data, receive_id=receive_id, config_path=config_path)
-    enriched_data = {**alert_data, **({"supervisor": resolved_sup} if resolved_sup else {})}
+    enriched_data, at_role_key, at_target = _enrich_at_target(alert_data, receive_id=receive_id, config_path=config_path)
 
     customer_id = str(enriched_data.get("customer_id") or "")
     analysis_date = str(enriched_data.get("analysis_date") or "")
@@ -227,24 +264,39 @@ def build_alert_card(
         if not isinstance(field_spec, dict):
             continue
         label = str(field_spec.get("label") or "").strip()
+        fallback_label = str(field_spec.get("fallback_label") or "").strip()
         source_key = str(field_spec.get("source_key") or "").strip()
+        fallback_source_key = str(field_spec.get("fallback_source_key") or "").strip()
         external_key = str(field_spec.get("external_key") or "").strip()
+        fallback_external_key = str(field_spec.get("fallback_external_key") or "").strip()
         default_val = field_spec.get("default_value", "")
         fmt = field_spec.get("format")
 
+        display_label = label
         if source_key and source_key in enriched_data:
             raw_val = enriched_data.get(source_key)
         elif external_key and external_key in enriched_data:
             raw_val = enriched_data.get(external_key)
         else:
             raw_val = default_val
+        if (raw_val is None or str(raw_val).strip() == "") and (fallback_source_key or fallback_external_key):
+            if fallback_source_key and fallback_source_key in enriched_data and str(enriched_data.get(fallback_source_key) or "").strip():
+                raw_val = enriched_data.get(fallback_source_key)
+                if fallback_label:
+                    display_label = fallback_label
+            elif fallback_external_key and fallback_external_key in enriched_data and str(enriched_data.get(fallback_external_key) or "").strip():
+                raw_val = enriched_data.get(fallback_external_key)
+                if fallback_label:
+                    display_label = fallback_label
+            elif fallback_label:
+                display_label = fallback_label
         if source_key == "types":
             raw_val = _parse_json_or_list(raw_val)
         val_str = _format_field_value(raw_val, fmt, for_card=True)
         if isinstance(val_str, str) and "\\n" in val_str:
             val_str = val_str.replace("\\n", "\n")
         sep = "\n" if "\n" in val_str else ""
-        lines.append(f"**{label}**：{sep}{val_str}")
+        lines.append(f"**{display_label}**：{sep}{val_str}")
 
     elements: list[dict[str, Any]] = [
         {
@@ -332,8 +384,8 @@ def build_alert_card(
             "details": str(enriched_data.get("details") or "")[:800],
             "rule_ids": rule_ids_list,
         }
-        if resolved_sup:
-            base_ctx["supervisor"] = resolved_sup
+        if at_role_key and at_target:
+            base_ctx[at_role_key] = at_target
         if type_options:
             multi_hint = (
                 f"（当前命中多标签：{' / '.join(current_types)}）"
@@ -565,6 +617,7 @@ def _ensure_bitable_schema_locked(
         ("分析日期", 1),
         ("风险类型", 3),
         ("责任人", 3),
+        ("售后", 1),
         ("主管", 1),
         ("预警细节", 1),
         (verdict_label, 3),
@@ -600,7 +653,9 @@ def _build_bitable_fields(
     rids_list = _parse_json_or_list(record_data.get("rule_ids"))
     owner_raw = str(record_data.get("owner") or "advisor").strip()
     verdict_val = str(record_data.get("supervisor_verdict") or "").strip() or pending_verdict
-    sup_val = resolve_supervisor(record_data, config_path=config_path)
+    at_role_key, at_target = resolve_at_target(record_data, config_path=config_path)
+    advisor_val = at_target if at_role_key == "advisor" else ""
+    sup_val = at_target if at_role_key == "supervisor" else ""
 
     return {
         "预警ID": alert_id,
@@ -610,6 +665,7 @@ def _build_bitable_fields(
         "分析日期": adate,
         "风险类型": " / ".join(types_list),
         "责任人": ROLE_CN_MAP.get(owner_raw, owner_raw),
+        "售后": advisor_val,
         "主管": sup_val,
         "预警细节": str(record_data.get("details") or ""),
         verdict_label: verdict_val,
@@ -1168,8 +1224,7 @@ def send_alert_to_feishu(
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
 ) -> dict[str, Any]:
     """调用飞书发送消息 API 推送交互式预警卡片，并落库到 feishu_alert_feedback。"""
-    resolved_sup = resolve_supervisor(alert_data, receive_id=receive_id, config_path=config_path)
-    enriched_alert = {**alert_data, **({"supervisor": resolved_sup} if resolved_sup else {})}
+    enriched_alert, _, _ = _enrich_at_target(alert_data, receive_id=receive_id, config_path=config_path)
 
     suppressed_reason = check_feishu_card_suppression(
         enriched_alert, db_path=db_path, config_path=config_path
@@ -1295,11 +1350,16 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
             "details": str(raw_value.get("details") or ""),
             "rule_ids": rule_ids_hint or [],
         }
-        sup_hint = str(raw_value.get("supervisor") or "").strip() or resolve_supervisor(
-            pending_record, receive_id=open_chat_id
-        )
-        if sup_hint:
+        advisor_hint = str(raw_value.get("advisor") or "").strip()
+        sup_hint = str(raw_value.get("supervisor") or "").strip()
+        if advisor_hint:
+            pending_record["advisor"] = advisor_hint
+        elif sup_hint:
             pending_record["supervisor"] = sup_hint
+        else:
+            role_key, target = resolve_at_target(pending_record, receive_id=open_chat_id)
+            if role_key and target:
+                pending_record[role_key] = target
         resp.toast = CallBackToast({"type": "success", "content": f"已切换预警类型为: {selected_type}，请点击按钮确认"})
         resp.card = CallBackCard({"type": "raw", "data": build_alert_card(pending_record, receive_id=open_chat_id)})
         return resp
@@ -1350,11 +1410,16 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
 
     resp.toast = CallBackToast({"type": "success", "content": f"已记录评估: {verdict}"})
     if updated_record:
-        sup_hint = str(raw_value.get("supervisor") or "").strip() or resolve_supervisor(
-            updated_record, receive_id=open_chat_id
-        )
-        if sup_hint:
+        advisor_hint = str(raw_value.get("advisor") or "").strip()
+        sup_hint = str(raw_value.get("supervisor") or "").strip()
+        if advisor_hint:
+            updated_record["advisor"] = advisor_hint
+        elif sup_hint:
             updated_record["supervisor"] = sup_hint
+        else:
+            role_key, target = resolve_at_target(updated_record, receive_id=open_chat_id)
+            if role_key and target:
+                updated_record[role_key] = target
         sync_alert_to_bitable_async(updated_record)
         new_card = build_alert_card(
             updated_record,
