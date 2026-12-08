@@ -28,6 +28,7 @@ from db_adapter import (
     save_daily_slice_run,
 )
 from feishu_bot import (
+    check_feishu_card_suppression,
     clear_alert_feedback,
     save_alert_to_db,
     send_alert_to_feishu,
@@ -98,6 +99,7 @@ def _run_analyze_job(
     enable_tools: bool,
     multi_label: bool,
     advisor: str,
+    supervisor: str,
     receive_id: str,
     receive_id_type: str,
     db_path: str,
@@ -160,6 +162,7 @@ def _run_analyze_job(
                 "types": alert_obj.get("types") or [],
                 "owner": alert_obj.get("owner") or "advisor",
                 "advisor": advisor,
+                "supervisor": supervisor,
                 "details": alert_obj.get("details") or "",
                 "message_ids": alert_obj.get("message_ids") or [],
                 "rule_ids": alert_obj.get("rule_ids") or [],
@@ -169,7 +172,14 @@ def _run_analyze_job(
                     flat_alert, receive_id=receive_id, receive_id_type=receive_id_type, db_path=db_path
                 )
             else:
-                save_alert_to_db(flat_alert, db_path=db_path)
+                suppressed_reason = check_feishu_card_suppression(flat_alert, db_path=db_path)
+                if suppressed_reason:
+                    print(
+                        f"[Feishu Dedup] 无推送目标且命中静音，跳过落预警库与同步多维表格 (alert_id={flat_alert['alert_id']}, reason={suppressed_reason})",
+                        flush=True,
+                    )
+                else:
+                    save_alert_to_db(flat_alert, db_path=db_path)
         else:
             clear_alert_feedback(f"{cid}_{day}", db_path=db_path)
         print(f"[Analyze Worker] 完成: customer_id={cid}, day={day}", flush=True)
@@ -252,6 +262,7 @@ def analyze_daily_slice():
     enable_tools = bool(body.get("enable_tools", True))
     multi_label = bool(body["multi_label"]) if "multi_label" in body else MULTI_LABEL
     advisor = str(body.get("advisor") or payload.get("advisor") or "").strip()
+    supervisor = str(body.get("supervisor") or payload.get("supervisor") or "").strip()
     receive_id = str(body.get("feishu_receive_id") or os.environ.get("FEISHU_DEFAULT_RECEIVE_ID") or "").strip()
     receive_id_type = str(body.get("feishu_receive_id_type") or "chat_id").strip()
 
@@ -268,6 +279,7 @@ def analyze_daily_slice():
         enable_tools=enable_tools,
         multi_label=multi_label,
         advisor=advisor,
+        supervisor=supervisor,
         receive_id=receive_id,
         receive_id_type=receive_id_type,
         db_path=db_path,
