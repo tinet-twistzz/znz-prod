@@ -195,11 +195,18 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 supervisor_verdict VARCHAR(32),
                 applied_score_delta INTEGER,
                 details TEXT,
-                feishu_message_id VARCHAR(128)
+                feishu_message_id VARCHAR(128),
+                advisor VARCHAR(128),
+                supervisor VARCHAR(128),
+                receive_id VARCHAR(128)
             );
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS feishu_message_id VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS original_types TEXT;
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS applied_score_delta INTEGER;
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS advisor VARCHAR(128);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS supervisor VARCHAR(128);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS receive_id VARCHAR(128);
+            CREATE INDEX IF NOT EXISTS idx_feishu_feedback_cust_verdict_date ON feishu_alert_feedback (customer_id, supervisor_verdict, analysis_date DESC);
             CREATE TABLE IF NOT EXISTS playbook_rules_ledger (
                 alert_type VARCHAR(64),
                 rule_id VARCHAR(64) PRIMARY KEY,

@@ -16,6 +16,10 @@ push_fields:
   - label: "客户id"
     source_key: "customer_id"
     external_key: "customer_id"
+  - label: "群id"
+    source_key: "group_id"
+    external_key: "group_id"
+    show_in_card: false
   - label: "责任人"
     source_key: "owner"
     external_key: "owner"
@@ -82,7 +86,7 @@ callback:
       style: "danger"
       delta: -1
 
-# 4. 飞书群卡片防重复推送配置（仅跳过向飞书群发卡片，数据库与多维表格仍正常写入同步）
+# 4. 飞书群卡片防重复推送配置（命中防重静音后跳过发卡、不写入预警反馈库且不写多维表格）
 dedup:
   same_day_once: true
   confirmed_verdict: "发起预警"

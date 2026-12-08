@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -65,6 +65,7 @@ _CLIENT_LOCK = threading.Lock()
 _CLIENT_CACHE: dict[tuple[str, str], lark.Client] = {}
 _BITABLE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="feishu-bitable")
 _SCHEMA_LOCK = threading.Lock()
+_BITABLE_WRITE_LOCK = threading.RLock()
 
 
 @contextlib.contextmanager
@@ -263,6 +264,8 @@ def build_alert_card(
     for field_spec in cfg.get("push_fields", []):
         if not isinstance(field_spec, dict):
             continue
+        if not bool(field_spec.get("show_in_card", True)):
+            continue
         label = str(field_spec.get("label") or "").strip()
         fallback_label = str(field_spec.get("fallback_label") or "").strip()
         source_key = str(field_spec.get("source_key") or "").strip()
@@ -330,7 +333,9 @@ def build_alert_card(
     current_types = _parse_json_or_list(enriched_data.get("types") or enriched_data.get("type"))
     original_types = _parse_json_or_list(enriched_data.get("original_types")) or current_types
     has_types_in_push = any(
-        isinstance(fs, dict) and str(fs.get("source_key") or "").strip() == "types"
+        isinstance(fs, dict)
+        and str(fs.get("source_key") or "").strip() == "types"
+        and bool(fs.get("show_in_card", True))
         for fs in (cfg.get("push_fields") or [])
     )
     for ct in current_types:
@@ -358,7 +363,7 @@ def build_alert_card(
             types_str = f"**预警类型**：{' / '.join(current_types)}（原：{' / '.join(original_types)}）\n"
         else:
             types_str = f"**预警类型**：{' / '.join(current_types)}\n"
-        eval_day_str = str(evaluated_at or "").strip()[:10] or datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
+        eval_day_str = _format_eval_day(evaluated_at)
         elements.append(
             {
                 "tag": "div",
@@ -511,7 +516,7 @@ def _revert_verdict_scores(
     )
     if not rids:
         return
-    for rid in rids:
+    for rid in sorted(set(rids)):
         if prev_delta != 0:
             con.execute(
                 "UPDATE playbook_rules_ledger SET count = LEAST(%s, COALESCE(count, 0) - %s) WHERE rule_id = %s",
@@ -716,32 +721,33 @@ def sync_alert_to_bitable(
         ensure_bitable_schema(client, app_token, table_id, config_path=config_path)
         fields = _build_bitable_fields(record_data, pending_verdict=pending_verdict, config_path=config_path)
         alert_id = str(fields["预警ID"])
-        existing_ids = _find_bitable_record_ids(client, app_token, table_id, alert_id)
-        if existing_ids:
-            rec_id = existing_ids[0]
-            resp = client.bitable.v1.app_table_record.update(
-                UpdateAppTableRecordRequest.builder()
+        with _BITABLE_WRITE_LOCK:
+            existing_ids = _find_bitable_record_ids(client, app_token, table_id, alert_id)
+            if existing_ids:
+                rec_id = existing_ids[0]
+                resp = client.bitable.v1.app_table_record.update(
+                    UpdateAppTableRecordRequest.builder()
+                    .app_token(app_token)
+                    .table_id(table_id)
+                    .record_id(rec_id)
+                    .request_body(AppTableRecord.builder().fields(fields).build())
+                    .build()
+                )
+                if not resp.success():
+                    print(f"[Feishu Bitable] 更新记录失败: alert_id={alert_id}, code={resp.code}, msg={resp.msg}", flush=True)
+                    return None
+                return rec_id
+            resp = client.bitable.v1.app_table_record.create(
+                CreateAppTableRecordRequest.builder()
                 .app_token(app_token)
                 .table_id(table_id)
-                .record_id(rec_id)
                 .request_body(AppTableRecord.builder().fields(fields).build())
                 .build()
             )
+            if resp.success() and resp.data and resp.data.record:
+                return str(resp.data.record.record_id)
             if not resp.success():
-                print(f"[Feishu Bitable] 更新记录失败: alert_id={alert_id}, code={resp.code}, msg={resp.msg}", flush=True)
-                return None
-            return rec_id
-        resp = client.bitable.v1.app_table_record.create(
-            CreateAppTableRecordRequest.builder()
-            .app_token(app_token)
-            .table_id(table_id)
-            .request_body(AppTableRecord.builder().fields(fields).build())
-            .build()
-        )
-        if resp.success() and resp.data and resp.data.record:
-            return str(resp.data.record.record_id)
-        if not resp.success():
-            print(f"[Feishu Bitable] 新增记录失败: alert_id={alert_id}, code={resp.code}, msg={resp.msg}", flush=True)
+                print(f"[Feishu Bitable] 新增记录失败: alert_id={alert_id}, code={resp.code}, msg={resp.msg}", flush=True)
     except Exception as exc:
         print(f"[Feishu Bitable] 同步多维表格异常 (已忽略): {exc}", flush=True)
     return None
@@ -772,19 +778,20 @@ def delete_alert_from_bitable(
             return 0
         client = _get_feishu_client()
         assert client.bitable is not None
-        rec_ids = _find_bitable_record_ids(client, app_token, table_id, alert_id)
-        deleted = 0
-        for rid in rec_ids:
-            resp = client.bitable.v1.app_table_record.delete(
-                DeleteAppTableRecordRequest.builder()
-                .app_token(app_token)
-                .table_id(table_id)
-                .record_id(rid)
-                .build()
-            )
-            if resp.success():
-                deleted += 1
-        return deleted
+        with _BITABLE_WRITE_LOCK:
+            rec_ids = _find_bitable_record_ids(client, app_token, table_id, alert_id)
+            deleted = 0
+            for rid in rec_ids:
+                resp = client.bitable.v1.app_table_record.delete(
+                    DeleteAppTableRecordRequest.builder()
+                    .app_token(app_token)
+                    .table_id(table_id)
+                    .record_id(rid)
+                    .build()
+                )
+                if resp.success():
+                    deleted += 1
+            return deleted
     except Exception as exc:
         print(f"[Feishu Bitable] 删除多维表格记录异常 (已忽略): {exc}", flush=True)
         return 0
@@ -798,13 +805,17 @@ def sync_all_db_alerts_to_bitable(
     init_production_db(db_path)
     cols = [
         "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
-        "analysis_date", "types", "owner", "message_ids", "rule_ids", "supervisor_verdict", "details",
+        "analysis_date", "types", "original_types", "owner", "message_ids",
+        "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
+        "advisor", "supervisor", "receive_id",
     ]
     with connect_db(db_path, read_only=True) as con:
         rows = con.execute(
             """
             SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
-                   analysis_date, types, owner, message_ids, rule_ids, supervisor_verdict, details
+                   analysis_date, types, original_types, owner, message_ids,
+                   rule_ids, supervisor_verdict, applied_score_delta, details,
+                   advisor, supervisor, receive_id
             FROM feishu_alert_feedback
             ORDER BY analysis_date ASC, alert_id ASC
             """
@@ -872,6 +883,9 @@ def save_alert_to_db(
     eff_applied_delta: int | None = None
     types_json = json.dumps(types_val, ensure_ascii=False) if not isinstance(types_val, str) else types_val
     eff_orig_types: str | None = types_json
+    advisor_val = str(alert_data.get("advisor") or "").strip() or None
+    supervisor_val = str(alert_data.get("supervisor") or "").strip() or None
+    receive_id_val = str(alert_data.get("receive_id") or alert_data.get("feishu_receive_id") or "").strip() or None
 
     try:
         init_production_db(db_path)
@@ -888,7 +902,7 @@ def save_alert_to_db(
                         old_rids = [str(x).strip() for x in (json.loads(existing[2]) if existing[2] else []) if str(x).strip()]
                     except Exception:
                         old_rids = []
-                    new_rids = [str(x).strip() for x in (rule_ids_val if isinstance(rule_ids_val, list) else json.loads(rule_ids_val or "[]")) if str(x).strip()]
+                    new_rids = _parse_json_or_list(rule_ids_val)
                     if set(old_rids) == set(new_rids):
                         eff_verdict = existing[0]
                         eff_eval_at = existing[1]
@@ -914,9 +928,9 @@ def save_alert_to_db(
                         alert_id, customer_id, customer_name, group_id,
                         evaluated_at, analysis_date, types, original_types, owner,
                         message_ids, rule_ids, supervisor_verdict, applied_score_delta,
-                        details, feishu_message_id
+                        details, feishu_message_id, advisor, supervisor, receive_id
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     ON CONFLICT (alert_id) DO UPDATE SET
                         customer_id = EXCLUDED.customer_id,
@@ -935,6 +949,18 @@ def save_alert_to_db(
                         feishu_message_id = COALESCE(
                             NULLIF(EXCLUDED.feishu_message_id, ''),
                             feishu_alert_feedback.feishu_message_id
+                        ),
+                        advisor = COALESCE(
+                            NULLIF(EXCLUDED.advisor, ''),
+                            feishu_alert_feedback.advisor
+                        ),
+                        supervisor = COALESCE(
+                            NULLIF(EXCLUDED.supervisor, ''),
+                            feishu_alert_feedback.supervisor
+                        ),
+                        receive_id = COALESCE(
+                            NULLIF(EXCLUDED.receive_id, ''),
+                            feishu_alert_feedback.receive_id
                         )
                     """,
                     [
@@ -953,6 +979,9 @@ def save_alert_to_db(
                         eff_applied_delta,
                         str(alert_data.get("details") or ""),
                         str(feishu_message_id or "").strip() or None,
+                        advisor_val,
+                        supervisor_val,
+                        receive_id_val,
                     ],
                 )
     except Exception as exc:
@@ -979,7 +1008,21 @@ _ALERT_FEEDBACK_COLS = (
     "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
     "analysis_date", "types", "original_types", "owner", "message_ids",
     "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
+    "advisor", "supervisor", "receive_id",
 )
+
+
+def _format_eval_day(evaluated_at: Any) -> str:
+    raw = str(evaluated_at or "").strip()
+    if raw:
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(SHANGHAI_TZ)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return raw[:10]
+    return datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
 
 
 def _fetch_alert_feedback_record(con: Any, alert_id: str) -> dict[str, Any] | None:
@@ -987,7 +1030,8 @@ def _fetch_alert_feedback_record(con: Any, alert_id: str) -> dict[str, Any] | No
         """
         SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
                analysis_date, types, original_types, owner, message_ids,
-               rule_ids, supervisor_verdict, applied_score_delta, details
+               rule_ids, supervisor_verdict, applied_score_delta, details,
+               advisor, supervisor, receive_id
         FROM feishu_alert_feedback
         WHERE alert_id = %s
         """,
@@ -1031,6 +1075,7 @@ def update_supervisor_verdict(
     sync_bitable: bool = True,
     sync_bitable_async: bool = True,
     lock_after_eval: bool = False,
+    fallback_record: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """更新指定预警的评估结果，修改规则 count（原类型发起预警+1，改类型后发起预警-1，暂不发起0，误报-1），并在到达阈值时触发 Hook。"""
     init_production_db(db_path)
@@ -1044,8 +1089,46 @@ def update_supervisor_verdict(
                 f"SELECT supervisor_verdict, rule_ids, types, original_types, applied_score_delta FROM feishu_alert_feedback WHERE alert_id = %s{_for_update(con)}",
                 [alert_id],
             ).fetchone()
+            if not prev_row and fallback_record:
+                fb_types = _parse_json_or_list(fallback_record.get("types"))
+                fb_orig_types = _parse_json_or_list(fallback_record.get("original_types")) or fb_types
+                fb_rids = _parse_json_or_list(fallback_record.get("rule_ids"))
+                con.execute(
+                    """
+                    INSERT INTO feishu_alert_feedback (
+                        alert_id, customer_id, customer_name, group_id,
+                        analysis_date, types, original_types, owner,
+                        message_ids, rule_ids, details, advisor, supervisor, receive_id
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (alert_id) DO NOTHING
+                    """,
+                    [
+                        alert_id,
+                        str(fallback_record.get("customer_id") or ""),
+                        str(fallback_record.get("customer_name") or ""),
+                        str(fallback_record.get("group_id") or ""),
+                        str(fallback_record.get("analysis_date") or ""),
+                        json.dumps(fb_types, ensure_ascii=False),
+                        json.dumps(fb_orig_types, ensure_ascii=False),
+                        str(fallback_record.get("owner") or "advisor"),
+                        "[]",
+                        json.dumps(fb_rids, ensure_ascii=False),
+                        str(fallback_record.get("details") or ""),
+                        str(fallback_record.get("advisor") or "").strip() or None,
+                        str(fallback_record.get("supervisor") or "").strip() or None,
+                        str(fallback_record.get("receive_id") or "").strip() or None,
+                    ],
+                )
+                prev_row = con.execute(
+                    f"SELECT supervisor_verdict, rule_ids, types, original_types, applied_score_delta FROM feishu_alert_feedback WHERE alert_id = %s{_for_update(con)}",
+                    [alert_id],
+                ).fetchone()
+            if not prev_row:
+                return None
             prev_verdict = prev_row[0] if prev_row else None
-            if lock_after_eval and prev_verdict:
+            if lock_after_eval and str(prev_verdict or "").strip():
                 locked_record = _fetch_alert_feedback_record(con, alert_id)
                 if locked_record:
                     locked_record["_already_evaluated"] = True
@@ -1112,7 +1195,7 @@ def update_supervisor_verdict(
                     config_path=config_path,
                     max_count=max_count,
                 )
-                for rid in effective_rids:
+                for rid in sorted(set(effective_rids)):
                     if target_delta > 0:
                         con.execute(
                             "UPDATE playbook_rules_ledger SET count = LEAST(%s, COALESCE(count, 0) + %s) WHERE rule_id = %s",
@@ -1174,14 +1257,14 @@ def _get_dedup_config(config_path: Path | str = DEFAULT_CARD_CONFIG_PATH) -> tup
     cfg = load_card_config(config_path)
     d_cfg = cfg.get("dedup") or {}
     if not isinstance(d_cfg, dict):
-        return True, "发起预警", 7
+        return True, "发起预警", 30
     same_day_once = bool(d_cfg.get("same_day_once", True))
     confirmed_verdict = str(d_cfg.get("confirmed_verdict") or "发起预警").strip()
-    raw_days = d_cfg.get("confirmed_mute_days", 7)
+    raw_days = d_cfg.get("confirmed_mute_days", 30)
     try:
-        mute_days = int(raw_days) if raw_days is not None else 7
+        mute_days = int(raw_days) if raw_days is not None else 30
     except (TypeError, ValueError):
-        mute_days = 7
+        mute_days = 30
     return same_day_once, confirmed_verdict, mute_days
 
 
@@ -1212,7 +1295,7 @@ def check_feishu_card_suppression(
     db_path: Path | str | None = None,
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
 ) -> str | None:
-    """检查当前预警是否应跳过发送飞书群卡片（仍会正常落库与同步多维表格）。"""
+    """检查当前预警是否命中防重/静音；命中则跳过发送飞书卡片、不写入预警反馈库且不同步多维表格。"""
     customer_id = str(alert_data.get("customer_id") or "").strip()
     analysis_date = str(alert_data.get("analysis_date") or "").strip()
     alert_id = str(
@@ -1236,8 +1319,8 @@ def check_feishu_card_suppression(
                     existing_verdict = str(row[1] or "").strip()
                     if existing_msg_id:
                         return f"same_day_already_sent:{existing_msg_id}"
-                    if confirmed_verdict and existing_verdict == confirmed_verdict:
-                        return f"same_day_already_confirmed:{existing_verdict}"
+                    if existing_verdict:
+                        return f"same_day_already_evaluated:{existing_verdict}"
 
             if customer_id and analysis_date:
                 try:
@@ -1245,6 +1328,7 @@ def check_feishu_card_suppression(
                 except ValueError:
                     curr_dt = None
                 if curr_dt is not None:
+                    curr_iso = curr_dt.isoformat()
                     if confirmed_verdict and mute_days != 0:
                         prev_row = con.execute(
                             """
@@ -1257,7 +1341,7 @@ def check_feishu_card_suppression(
                             ORDER BY analysis_date DESC
                             LIMIT 1
                             """,
-                            [customer_id, confirmed_verdict, analysis_date],
+                            [customer_id, confirmed_verdict, curr_iso],
                         ).fetchone()
                         if prev_row and prev_row[0]:
                             try:
@@ -1275,20 +1359,37 @@ def check_feishu_card_suppression(
                     if type_mute_rules and curr_types:
                         verdicts = list(type_mute_rules.keys())
                         placeholders = ", ".join("%s" for _ in verdicts)
-                        hist_rows = con.execute(
-                            f"""
-                            SELECT analysis_date, alert_id, supervisor_verdict, types
-                            FROM feishu_alert_feedback
-                            WHERE customer_id = %s
-                              AND supervisor_verdict IN ({placeholders})
-                              AND analysis_date IS NOT NULL
-                              AND analysis_date < %s
-                            ORDER BY analysis_date DESC
-                            """,
-                            [customer_id, *verdicts, analysis_date],
-                        ).fetchall()
+                        has_perm = any(d < 0 for d in type_mute_rules.values())
+                        if has_perm:
+                            hist_rows = con.execute(
+                                f"""
+                                SELECT analysis_date, alert_id, supervisor_verdict, types, original_types
+                                FROM feishu_alert_feedback
+                                WHERE customer_id = %s
+                                  AND supervisor_verdict IN ({placeholders})
+                                  AND analysis_date IS NOT NULL
+                                  AND analysis_date < %s
+                                ORDER BY analysis_date DESC
+                                """,
+                                [customer_id, *verdicts, curr_iso],
+                            ).fetchall()
+                        else:
+                            min_iso = (curr_dt - timedelta(days=max(type_mute_rules.values()))).isoformat()
+                            hist_rows = con.execute(
+                                f"""
+                                SELECT analysis_date, alert_id, supervisor_verdict, types, original_types
+                                FROM feishu_alert_feedback
+                                WHERE customer_id = %s
+                                  AND supervisor_verdict IN ({placeholders})
+                                  AND analysis_date IS NOT NULL
+                                  AND analysis_date >= %s
+                                  AND analysis_date < %s
+                                ORDER BY analysis_date DESC
+                                """,
+                                [customer_id, *verdicts, min_iso, curr_iso],
+                            ).fetchall()
                         muted_types: dict[str, tuple[str, str, int, int]] = {}
-                        for h_date, h_alert_id, h_verdict, h_types_raw in hist_rows:
+                        for h_date, h_alert_id, h_verdict, h_types_raw, h_orig_types_raw in hist_rows:
                             try:
                                 prev_dt = date.fromisoformat(str(h_date or "").strip())
                             except ValueError:
@@ -1299,7 +1400,8 @@ def check_feishu_card_suppression(
                             v_name = str(h_verdict or "").strip()
                             rule_days = type_mute_rules.get(v_name, 0)
                             if rule_days < 0 or (rule_days > 0 and delta_days <= rule_days):
-                                for t_item in _parse_json_or_list(h_types_raw):
+                                combined_types = _parse_json_or_list(h_types_raw) + _parse_json_or_list(h_orig_types_raw)
+                                for t_item in combined_types:
                                     muted_types.setdefault(t_item, (v_name, str(h_alert_id or ""), delta_days, rule_days))
                         if all(t_item in muted_types for t_item in curr_types):
                             v_name, last_aid, d_days, r_days = muted_types[curr_types[0]]
@@ -1326,12 +1428,12 @@ def send_alert_to_feishu(
     )
     if suppressed_reason:
         print(
-            f"[Feishu Dedup] 跳过发送飞书卡片 (alert_id={enriched_alert.get('alert_id') or ''}, reason={suppressed_reason})，仍正常落库并同步多维表格",
+            f"[Feishu Dedup] 跳过发送飞书卡片，不落预警库且不同步多维表格 (alert_id={enriched_alert.get('alert_id') or ''}, reason={suppressed_reason})",
             flush=True,
         )
-        alert_id = save_alert_to_db(
-            enriched_alert, feishu_message_id="", db_path=db_path, config_path=config_path
-        )
+        cid_str = str(enriched_alert.get("customer_id") or "")
+        adate_str = str(enriched_alert.get("analysis_date") or "")
+        alert_id = str(enriched_alert.get("alert_id") or f"{cid_str}_{adate_str}")
         return {
             "alert_id": alert_id,
             "feishu_message_id": "",
@@ -1348,6 +1450,11 @@ def send_alert_to_feishu(
     assert client.im is not None
 
     card_dict = build_alert_card(enriched_alert, config_path=config_path, receive_id=receive_id)
+    pre_alert = {**enriched_alert, "receive_id": receive_id}
+    alert_id = save_alert_to_db(
+        pre_alert, feishu_message_id="", db_path=db_path, config_path=config_path, sync_bitable=False
+    )
+
     req = (
         CreateMessageRequest.builder()
         .receive_id_type(receive_id_type)
@@ -1360,14 +1467,42 @@ def send_alert_to_feishu(
         )
         .build()
     )
-    resp = client.im.v1.message.create(req)
-    if not resp.success():
-        raise RuntimeError(f"飞书卡片发送失败: code={resp.code}, msg={resp.msg}")
+    try:
+        resp = client.im.v1.message.create(req)
+        if not resp.success():
+            raise RuntimeError(f"飞书卡片发送失败: code={resp.code}, msg={resp.msg}")
+    except Exception:
+        try:
+            with connect_db(db_path) as con:
+                con.execute(
+                    "DELETE FROM feishu_alert_feedback WHERE alert_id = %s AND supervisor_verdict IS NULL AND feishu_message_id IS NULL",
+                    [alert_id],
+                )
+        except Exception:
+            pass
+        raise
 
     feishu_msg_id = str(getattr(resp.data, "message_id", "") or "").strip() or "sent"
-    alert_id = save_alert_to_db(
-        enriched_alert, feishu_message_id=feishu_msg_id, db_path=db_path, config_path=config_path
-    )
+    bitable_record: dict[str, Any] = {**pre_alert, "alert_id": alert_id}
+    try:
+        with connect_db(db_path) as con:
+            with _db_tx(con):
+                con.execute(
+                    "UPDATE feishu_alert_feedback SET feishu_message_id = COALESCE(NULLIF(%s, ''), feishu_message_id) WHERE alert_id = %s",
+                    [feishu_msg_id, alert_id],
+                )
+    except Exception as exc:
+        print(f"[Feishu DB] 更新 feishu_message_id 失败: {exc}", flush=True)
+
+    with _BITABLE_WRITE_LOCK:
+        try:
+            with connect_db(db_path, read_only=True) as con:
+                latest_row = _fetch_alert_feedback_record(con, alert_id)
+                if latest_row:
+                    bitable_record = latest_row
+        except Exception:
+            pass
+        sync_alert_to_bitable(bitable_record, config_path=config_path)
     return {
         "alert_id": alert_id,
         "feishu_message_id": feishu_msg_id,
@@ -1431,6 +1566,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
     if not verdict and selected_type and action_type in ("", "change_type"):
         if alert_id:
             try:
+                init_production_db()
                 with connect_db(read_only=True) as con:
                     existing_record = _fetch_alert_feedback_record(con, alert_id)
                 if existing_record and existing_record.get("supervisor_verdict"):
@@ -1447,8 +1583,10 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
                         ),
                     })
                     return resp
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[Feishu Callback] 校验预警状态失败，拒绝切类型以防覆写: alert_id={alert_id}, err={exc}", flush=True)
+                resp.toast = CallBackToast({"type": "warning", "content": "系统繁忙，请稍后重试"})
+                return resp
         print(
             f"[Feishu Callback] 主管调整预警类型: alert_id={alert_id}, types={effective_types}",
             flush=True,
@@ -1479,41 +1617,46 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
         resp.toast = CallBackToast({"type": "warning", "content": f"未检测到有效的评估结果 {verdict_field_name}"})
         return resp
 
-    updated_record: dict[str, Any] | None = None
-    if alert_id:
-        try:
-            updated_record = update_supervisor_verdict(
-                alert_id,
-                verdict,
-                rule_ids_hint=rule_ids_hint,
-                types_override=types_override,
-                types_modified=types_changed,
-                original_types=original_types,
-                sync_bitable=False,
-                lock_after_eval=True,
-            )
-        except Exception as exc:
-            print(f"[Feishu Callback] 数据库更新暂不可用，使用按钮上下文回写多维表格: {exc}", flush=True)
+    if not alert_id:
+        resp.toast = CallBackToast({"type": "warning", "content": "缺少预警编号，无法记录评估"})
+        return resp
 
-    if not updated_record and alert_id:
-        evaluated_at = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
-        curr_delta = _verdict_count_delta(verdict)
-        fb_delta = -1 if (curr_delta > 0 and types_changed) else curr_delta
-        updated_record = {
-            "alert_id": alert_id,
-            "customer_id": str(raw_value.get("customer_id") or ""),
-            "customer_name": str(raw_value.get("customer_name") or ""),
-            "group_id": str(raw_value.get("group_id") or ""),
-            "analysis_date": str(raw_value.get("analysis_date") or ""),
-            "types": effective_types,
-            "original_types": original_types,
-            "owner": str(raw_value.get("owner") or "advisor"),
-            "details": str(raw_value.get("details") or ""),
-            "rule_ids": rule_ids_hint or [],
-            "supervisor_verdict": verdict,
-            "applied_score_delta": fb_delta,
-            "evaluated_at": evaluated_at,
-        }
+    fallback_ctx: dict[str, Any] = {
+        "alert_id": alert_id,
+        "customer_id": str(raw_value.get("customer_id") or ""),
+        "customer_name": str(raw_value.get("customer_name") or ""),
+        "group_id": str(raw_value.get("group_id") or ""),
+        "analysis_date": str(raw_value.get("analysis_date") or ""),
+        "types": effective_types,
+        "original_types": original_types,
+        "owner": str(raw_value.get("owner") or "advisor"),
+        "details": str(raw_value.get("details") or ""),
+        "rule_ids": rule_ids_hint or [],
+        "advisor": str(raw_value.get("advisor") or "").strip(),
+        "supervisor": str(raw_value.get("supervisor") or "").strip(),
+        "receive_id": open_chat_id,
+    }
+
+    try:
+        updated_record = update_supervisor_verdict(
+            alert_id,
+            verdict,
+            rule_ids_hint=rule_ids_hint,
+            types_override=types_override,
+            types_modified=types_changed,
+            original_types=original_types,
+            sync_bitable=False,
+            lock_after_eval=True,
+            fallback_record=fallback_ctx,
+        )
+    except Exception as exc:
+        print(f"[Feishu Callback] 数据库更新失败，拒绝覆盖群卡片与多维表格: alert_id={alert_id}, err={exc}", flush=True)
+        resp.toast = CallBackToast({"type": "warning", "content": "数据库暂不可用，评估未保存，请稍后重试"})
+        return resp
+
+    if not updated_record:
+        resp.toast = CallBackToast({"type": "warning", "content": "预警记录已失效或被重置，请刷新后重试"})
+        return resp
 
     already_evaluated = bool(updated_record and updated_record.pop("_already_evaluated", False))
     if already_evaluated and updated_record:
