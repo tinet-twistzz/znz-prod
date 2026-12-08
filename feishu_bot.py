@@ -358,6 +358,7 @@ def build_alert_card(
             types_str = f"**预警类型**：{' / '.join(current_types)}（原：{' / '.join(original_types)}）\n"
         else:
             types_str = f"**预警类型**：{' / '.join(current_types)}\n"
+        eval_day_str = str(evaluated_at or "").strip()[:10] or datetime.now(SHANGHAI_TZ).strftime("%Y-%m-%d")
         elements.append(
             {
                 "tag": "div",
@@ -366,7 +367,7 @@ def build_alert_card(
                     "content": (
                         f"{types_str}"
                         f"**{verdict_label}**：**{supervisor_verdict}**{rids_str}\n"
-                        f"**{time_label}**：{evaluated_at or datetime.now(SHANGHAI_TZ).isoformat(timespec='seconds')}"
+                        f"**{time_label}**：{eval_day_str}"
                     ),
                 },
             }
@@ -444,7 +445,7 @@ def build_alert_card(
             elements.append({"tag": "action", "actions": buttons})
 
     return {
-        "config": {"wide_screen_mode": True},
+        "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": header_template,
             "title": {
@@ -974,6 +975,47 @@ def save_alert_to_db(
     return alert_id
 
 
+_ALERT_FEEDBACK_COLS = (
+    "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
+    "analysis_date", "types", "original_types", "owner", "message_ids",
+    "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
+)
+
+
+def _fetch_alert_feedback_record(con: Any, alert_id: str) -> dict[str, Any] | None:
+    row = con.execute(
+        """
+        SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
+               analysis_date, types, original_types, owner, message_ids,
+               rule_ids, supervisor_verdict, applied_score_delta, details
+        FROM feishu_alert_feedback
+        WHERE alert_id = %s
+        """,
+        [alert_id],
+    ).fetchone()
+    if not row:
+        return None
+    return dict(zip(_ALERT_FEEDBACK_COLS, row))
+
+
+def _apply_at_target_hints(
+    record: dict[str, Any],
+    raw_value: dict[str, Any],
+    open_chat_id: str,
+) -> dict[str, Any]:
+    advisor_hint = str(raw_value.get("advisor") or "").strip()
+    sup_hint = str(raw_value.get("supervisor") or "").strip()
+    if advisor_hint:
+        record["advisor"] = advisor_hint
+    elif sup_hint:
+        record["supervisor"] = sup_hint
+    else:
+        role_key, target = resolve_at_target(record, receive_id=open_chat_id)
+        if role_key and target:
+            record[role_key] = target
+    return record
+
+
 def update_supervisor_verdict(
     alert_id: str,
     supervisor_verdict: str,
@@ -988,6 +1030,7 @@ def update_supervisor_verdict(
     original_types: list[str] | None = None,
     sync_bitable: bool = True,
     sync_bitable_async: bool = True,
+    lock_after_eval: bool = False,
 ) -> dict[str, Any] | None:
     """更新指定预警的评估结果，修改规则 count（原类型发起预警+1，改类型后发起预警-1，暂不发起0，误报-1），并在到达阈值时触发 Hook。"""
     init_production_db(db_path)
@@ -1002,6 +1045,11 @@ def update_supervisor_verdict(
                 [alert_id],
             ).fetchone()
             prev_verdict = prev_row[0] if prev_row else None
+            if lock_after_eval and prev_verdict:
+                locked_record = _fetch_alert_feedback_record(con, alert_id)
+                if locked_record:
+                    locked_record["_already_evaluated"] = True
+                    return locked_record
             stored_rids_str = prev_row[1] if prev_row else "[]"
             try:
                 stored_rids = json.loads(stored_rids_str) if stored_rids_str else []
@@ -1097,23 +1145,10 @@ def update_supervisor_verdict(
                         if new_cnt <= trigger_count and rid not in triggered_rids:
                             triggered_rids.append(rid)
 
-            row = con.execute(
-                """
-                SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
-                       analysis_date, types, original_types, owner, message_ids, rule_ids, supervisor_verdict, applied_score_delta, details
-                FROM feishu_alert_feedback
-                WHERE alert_id = %s
-                """,
-                [alert_id],
-            ).fetchone()
+            out_record = _fetch_alert_feedback_record(con, alert_id)
 
-    if not row:
+    if not out_record:
         return None
-    cols = [
-        "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
-        "analysis_date", "types", "original_types", "owner", "message_ids", "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
-    ]
-    out_record = dict(zip(cols, row))
     if sync_bitable:
         if sync_bitable_async:
             sync_alert_to_bitable_async(out_record, config_path=config_path)
@@ -1150,6 +1185,28 @@ def _get_dedup_config(config_path: Path | str = DEFAULT_CARD_CONFIG_PATH) -> tup
     return same_day_once, confirmed_verdict, mute_days
 
 
+def _get_type_mute_rules(config_path: Path | str = DEFAULT_CARD_CONFIG_PATH) -> dict[str, int]:
+    """读取按风险类型静音的评估结论与天数配置（如 暂不发起/误报 同类型 7 天内不重发）。"""
+    cfg = load_card_config(config_path)
+    d_cfg = cfg.get("dedup") or {}
+    if not isinstance(d_cfg, dict):
+        return {"暂不发起": 7, "误报": 7}
+    rules: dict[str, int] = {}
+    for verdict_key, days_key, default_verdict, default_days in (
+        ("deferred_verdict", "deferred_mute_days", "暂不发起", 7),
+        ("false_positive_verdict", "false_positive_mute_days", "误报", 7),
+    ):
+        verdict_name = str(d_cfg.get(verdict_key) or default_verdict).strip()
+        raw_days = d_cfg.get(days_key, default_days)
+        try:
+            days = int(raw_days) if raw_days is not None else default_days
+        except (TypeError, ValueError):
+            days = default_days
+        if verdict_name and days != 0:
+            rules[verdict_name] = days
+    return rules
+
+
 def check_feishu_card_suppression(
     alert_data: dict[str, Any],
     db_path: Path | str | None = None,
@@ -1162,7 +1219,8 @@ def check_feishu_card_suppression(
         alert_data.get("alert_id") or (f"{customer_id}_{analysis_date}" if customer_id and analysis_date else "")
     ).strip()
     same_day_once, confirmed_verdict, mute_days = _get_dedup_config(config_path)
-    if not same_day_once and mute_days == 0:
+    type_mute_rules = _get_type_mute_rules(config_path)
+    if not same_day_once and mute_days == 0 and not type_mute_rules:
         return None
 
     try:
@@ -1181,36 +1239,73 @@ def check_feishu_card_suppression(
                     if confirmed_verdict and existing_verdict == confirmed_verdict:
                         return f"same_day_already_confirmed:{existing_verdict}"
 
-            if confirmed_verdict and mute_days != 0 and customer_id and analysis_date:
+            if customer_id and analysis_date:
                 try:
                     curr_dt = date.fromisoformat(analysis_date)
                 except ValueError:
                     curr_dt = None
                 if curr_dt is not None:
-                    prev_row = con.execute(
-                        """
-                        SELECT analysis_date, alert_id
-                        FROM feishu_alert_feedback
-                        WHERE customer_id = %s
-                          AND supervisor_verdict = %s
-                          AND analysis_date IS NOT NULL
-                          AND analysis_date < %s
-                        ORDER BY analysis_date DESC
-                        LIMIT 1
-                        """,
-                        [customer_id, confirmed_verdict, analysis_date],
-                    ).fetchone()
-                    if prev_row and prev_row[0]:
-                        try:
-                            prev_dt = date.fromisoformat(str(prev_row[0]).strip())
-                        except ValueError:
-                            prev_dt = None
-                        if prev_dt is not None:
+                    if confirmed_verdict and mute_days != 0:
+                        prev_row = con.execute(
+                            """
+                            SELECT analysis_date, alert_id
+                            FROM feishu_alert_feedback
+                            WHERE customer_id = %s
+                              AND supervisor_verdict = %s
+                              AND analysis_date IS NOT NULL
+                              AND analysis_date < %s
+                            ORDER BY analysis_date DESC
+                            LIMIT 1
+                            """,
+                            [customer_id, confirmed_verdict, analysis_date],
+                        ).fetchone()
+                        if prev_row and prev_row[0]:
+                            try:
+                                prev_dt = date.fromisoformat(str(prev_row[0]).strip())
+                            except ValueError:
+                                prev_dt = None
+                            if prev_dt is not None:
+                                delta_days = (curr_dt - prev_dt).days
+                                if mute_days < 0 and delta_days > 0:
+                                    return f"confirmed_mute_permanent:last={prev_row[1]}"
+                                if mute_days > 0 and 0 < delta_days <= mute_days:
+                                    return f"confirmed_mute_{mute_days}d:last={prev_row[1]},days_since={delta_days}"
+
+                    curr_types = _parse_json_or_list(alert_data.get("types") or alert_data.get("type"))
+                    if type_mute_rules and curr_types:
+                        verdicts = list(type_mute_rules.keys())
+                        placeholders = ", ".join("%s" for _ in verdicts)
+                        hist_rows = con.execute(
+                            f"""
+                            SELECT analysis_date, alert_id, supervisor_verdict, types
+                            FROM feishu_alert_feedback
+                            WHERE customer_id = %s
+                              AND supervisor_verdict IN ({placeholders})
+                              AND analysis_date IS NOT NULL
+                              AND analysis_date < %s
+                            ORDER BY analysis_date DESC
+                            """,
+                            [customer_id, *verdicts, analysis_date],
+                        ).fetchall()
+                        muted_types: dict[str, tuple[str, str, int, int]] = {}
+                        for h_date, h_alert_id, h_verdict, h_types_raw in hist_rows:
+                            try:
+                                prev_dt = date.fromisoformat(str(h_date or "").strip())
+                            except ValueError:
+                                continue
                             delta_days = (curr_dt - prev_dt).days
-                            if mute_days < 0 and delta_days > 0:
-                                return f"confirmed_mute_permanent:last={prev_row[1]}"
-                            if mute_days > 0 and 0 < delta_days <= mute_days:
-                                return f"confirmed_mute_{mute_days}d:last={prev_row[1]},days_since={delta_days}"
+                            if delta_days <= 0:
+                                continue
+                            v_name = str(h_verdict or "").strip()
+                            rule_days = type_mute_rules.get(v_name, 0)
+                            if rule_days < 0 or (rule_days > 0 and delta_days <= rule_days):
+                                for t_item in _parse_json_or_list(h_types_raw):
+                                    muted_types.setdefault(t_item, (v_name, str(h_alert_id or ""), delta_days, rule_days))
+                        if all(t_item in muted_types for t_item in curr_types):
+                            v_name, last_aid, d_days, r_days = muted_types[curr_types[0]]
+                            if r_days < 0:
+                                return f"same_type_mute_permanent:verdict={v_name},types={'/'.join(curr_types)},last={last_aid}"
+                            return f"same_type_mute_{r_days}d:verdict={v_name},types={'/'.join(curr_types)},last={last_aid},days_since={d_days}"
     except Exception as exc:
         print(f"[Feishu Dedup] 防重检查跳过（数据库暂不可用）: {exc}", flush=True)
     return None
@@ -1334,6 +1429,26 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
 
     action_type = str(raw_value.get("action_type") or "").strip()
     if not verdict and selected_type and action_type in ("", "change_type"):
+        if alert_id:
+            try:
+                with connect_db(read_only=True) as con:
+                    existing_record = _fetch_alert_feedback_record(con, alert_id)
+                if existing_record and existing_record.get("supervisor_verdict"):
+                    _apply_at_target_hints(existing_record, raw_value, open_chat_id)
+                    existing_verdict = str(existing_record.get("supervisor_verdict") or "")
+                    resp.toast = CallBackToast({"type": "warning", "content": f"该预警已完成评估: {existing_verdict}，不可修改类型"})
+                    resp.card = CallBackCard({
+                        "type": "raw",
+                        "data": build_alert_card(
+                            existing_record,
+                            supervisor_verdict=existing_verdict,
+                            evaluated_at=existing_record.get("evaluated_at"),
+                            receive_id=open_chat_id,
+                        ),
+                    })
+                    return resp
+            except Exception:
+                pass
         print(
             f"[Feishu Callback] 主管调整预警类型: alert_id={alert_id}, types={effective_types}",
             flush=True,
@@ -1350,16 +1465,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
             "details": str(raw_value.get("details") or ""),
             "rule_ids": rule_ids_hint or [],
         }
-        advisor_hint = str(raw_value.get("advisor") or "").strip()
-        sup_hint = str(raw_value.get("supervisor") or "").strip()
-        if advisor_hint:
-            pending_record["advisor"] = advisor_hint
-        elif sup_hint:
-            pending_record["supervisor"] = sup_hint
-        else:
-            role_key, target = resolve_at_target(pending_record, receive_id=open_chat_id)
-            if role_key and target:
-                pending_record[role_key] = target
+        _apply_at_target_hints(pending_record, raw_value, open_chat_id)
         resp.toast = CallBackToast({"type": "success", "content": f"已切换预警类型为: {selected_type}，请点击按钮确认"})
         resp.card = CallBackCard({"type": "raw", "data": build_alert_card(pending_record, receive_id=open_chat_id)})
         return resp
@@ -1384,6 +1490,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
                 types_modified=types_changed,
                 original_types=original_types,
                 sync_bitable=False,
+                lock_after_eval=True,
             )
         except Exception as exc:
             print(f"[Feishu Callback] 数据库更新暂不可用，使用按钮上下文回写多维表格: {exc}", flush=True)
@@ -1408,19 +1515,17 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
             "evaluated_at": evaluated_at,
         }
 
-    resp.toast = CallBackToast({"type": "success", "content": f"已记录评估: {verdict}"})
+    already_evaluated = bool(updated_record and updated_record.pop("_already_evaluated", False))
+    if already_evaluated and updated_record:
+        existing_verdict = str(updated_record.get("supervisor_verdict") or "")
+        resp.toast = CallBackToast({"type": "warning", "content": f"该预警已完成评估: {existing_verdict}，不可重复操作"})
+    else:
+        resp.toast = CallBackToast({"type": "success", "content": f"已记录评估: {verdict}"})
+
     if updated_record:
-        advisor_hint = str(raw_value.get("advisor") or "").strip()
-        sup_hint = str(raw_value.get("supervisor") or "").strip()
-        if advisor_hint:
-            updated_record["advisor"] = advisor_hint
-        elif sup_hint:
-            updated_record["supervisor"] = sup_hint
-        else:
-            role_key, target = resolve_at_target(updated_record, receive_id=open_chat_id)
-            if role_key and target:
-                updated_record[role_key] = target
-        sync_alert_to_bitable_async(updated_record)
+        _apply_at_target_hints(updated_record, raw_value, open_chat_id)
+        if not already_evaluated:
+            sync_alert_to_bitable_async(updated_record)
         new_card = build_alert_card(
             updated_record,
             supervisor_verdict=updated_record.get("supervisor_verdict"),
