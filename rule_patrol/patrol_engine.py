@@ -1,4 +1,4 @@
-"""规则回调 Hook 触发、教师模型（qwen4-max, thinking_level=high）审查修改与最多 5 轮沙盒重试引擎。"""
+"""规则回调 Hook 触发、教师模型（qwen4-max, thinking_level=medium）审查修改与受控沙盒重试引擎。"""
 
 from __future__ import annotations
 
@@ -114,23 +114,32 @@ def verify_candidate_yaml(
     alert_type: str,
     harmful_cases: list[dict[str, Any]],
     config: dict[str, Any],
+    preloaded_random_samples: list[dict[str, Any]] | None = None,
+    preloaded_samples_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在沙盒 YAML 上运行子模型，返回原误报案例与随机非误报抽检案例的【修改前 vs 修改后】对比结果。"""
     v_cfg = config.get("verification") or {}
     eval_model = str(os.getenv("LLM_MODEL") or v_cfg.get("eval_model") or DEFAULT_LLM_MODEL).strip()
-    random_count = int(v_cfg.get("random_sample_count", 3))
+    random_count = int(v_cfg.get("random_sample_count", 2))
     seed = int(v_cfg.get("random_seed", 42))
 
     runnable_harmful = [c for c in harmful_cases if c.get("state_before")]
     exclude_keys = {(c["cid"], c["day"]) for c in runnable_harmful}
-    random_samples = load_random_verification_slices(exclude_keys, limit=random_count, seed=seed, db_path=db_path)
+    random_samples = (
+        list(preloaded_random_samples)
+        if preloaded_random_samples is not None
+        else load_random_verification_slices(exclude_keys, limit=random_count, seed=seed, db_path=db_path)
+    )
 
-    needed_cids = sorted({c["cid"] for c in runnable_harmful} | {s["cid"] for s in random_samples})
-    samples_map = {}
-    for cid in needed_cids:
-        pl = load_customer_payload(cid, db_path=db_path)
-        if pl:
-            samples_map[cid] = pl
+    if preloaded_samples_map is not None:
+        samples_map = preloaded_samples_map
+    else:
+        needed_cids = sorted({c["cid"] for c in runnable_harmful} | {s["cid"] for s in random_samples})
+        samples_map = {}
+        for cid in needed_cids:
+            pl = load_customer_payload(cid, db_path=db_path)
+            if pl:
+                samples_map[cid] = pl
 
     runnable_harmful = [c for c in runnable_harmful if c["cid"] in samples_map and c["day"] in samples_map[c["cid"]].get("days", {})]
     random_samples = [s for s in random_samples if s["cid"] in samples_map and s["day"] in samples_map[s["cid"]].get("days", {})]
@@ -248,19 +257,131 @@ def _format_rework_error_history(rework_history: list[dict[str, Any]]) -> str:
     if not rework_history:
         return "无（当前为第 1 次修改尝试）"
     failed_records = []
-    for item in rework_history:
+    for item in rework_history[-2:]:
         failed_harmful = [d for d in item.get("harmful_details", []) if not d.get("passed")]
         failed_random = [d for d in item.get("random_details", []) if not d.get("passed")]
-        failed_records.append(
+        rec_entry: dict[str, Any] = {
+            "attempt": item["attempt"],
+            "proposed_content": item["proposed_content"],
+            "diagnosis": item["diagnosis"],
+        }
+        if item.get("failure_reason"):
+            rec_entry["failure_reason"] = item["failure_reason"]
+        if failed_harmful:
+            rec_entry["harmful_cases_still_falsely_triggered"] = failed_harmful
+        if failed_random:
+            rec_entry["random_cases_regressed"] = failed_random
+        failed_records.append(rec_entry)
+    return json.dumps(failed_records, ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_rolling_input_for_teacher(rolling_in: dict[str, Any]) -> dict[str, Any]:
+    """精简教师模型提示词中的学生输入上下文：剥离 evidence_message_ids 等冗余元数据以节省 Token。"""
+    compacted: dict[str, Any] = {}
+    for key in ("analysis_date", "previous_snapshot", "prior_alert_feedbacks"):
+        if key in rolling_in and rolling_in[key] is not None:
+            compacted[key] = rolling_in[key]
+    raw_state = rolling_in.get("current_state")
+    if isinstance(raw_state, dict):
+        c_state: dict[str, Any] = {}
+        if "temperature" in raw_state:
+            c_state["temperature"] = raw_state["temperature"]
+        if "as_of_date" in raw_state:
+            c_state["as_of_date"] = raw_state["as_of_date"]
+        if isinstance(raw_state.get("profile"), dict) and raw_state["profile"]:
+            c_state["profile"] = [
+                {"fact": v.get("fact", ""), "value": v.get("value", "")}
+                for v in raw_state["profile"].values()
+                if isinstance(v, dict)
+            ]
+        if isinstance(raw_state.get("applications"), dict) and raw_state["applications"]:
+            c_state["applications"] = [
+                {
+                    ak: av
+                    for ak, av in v.items()
+                    if ak in ("project", "stage", "status", "current_status", "next_step", "owner") and av
+                }
+                for v in raw_state["applications"].values()
+                if isinstance(v, dict)
+            ]
+        compacted["current_state"] = c_state
+    raw_items = rolling_in.get("open_items")
+    if isinstance(raw_items, list) and raw_items:
+        compacted["open_items"] = [
             {
-                "attempt": item["attempt"],
-                "proposed_content": item["proposed_content"],
-                "diagnosis": item["diagnosis"],
-                "harmful_cases_still_falsely_triggered": failed_harmful,
-                "random_cases_regressed": failed_random,
+                ik: iv
+                for ik, iv in item.items()
+                if ik in ("id", "kind", "title", "owner", "due_at", "status", "progress", "application_id") and iv
             }
-        )
-    return json.dumps(failed_records, ensure_ascii=False, indent=2)
+            for item in raw_items
+            if isinstance(item, dict)
+        ]
+    if "messages" in rolling_in:
+        compacted["messages"] = rolling_in["messages"]
+    return compacted
+
+
+def _compact_case_for_teacher(case: dict[str, Any]) -> dict[str, Any]:
+    """组装去重瘦身后的单条误报案例供教师模型诊断（避免重复序列化消息体与空格缩进）。"""
+    raw_rolling = case.get("initial_student_rolling_input")
+    if isinstance(raw_rolling, dict):
+        rolling_section = _compact_rolling_input_for_teacher(raw_rolling)
+    else:
+        rolling_section = {
+            "day_summary": case.get("day_summary", ""),
+            "messages": (case.get("day_full_chat_messages") or [])[:50],
+        }
+    cited_ids = [
+        str(m.get("message_id"))
+        for m in (case.get("cited_messages") or [])
+        if isinstance(m, dict) and m.get("message_id")
+    ] or (case.get("recalled_evidence_ids") or [])
+    fp_out: dict[str, Any] = {
+        "predicted_type": case.get("predicted_type"),
+        "predicted_details": case.get("predicted_details"),
+        "cited_message_ids": cited_ids,
+    }
+    if len(case.get("predicted_types") or []) > 1:
+        fp_out["predicted_types"] = case["predicted_types"]
+    if not isinstance(raw_rolling, dict) and case.get("cited_messages"):
+        fp_out["cited_messages"] = case["cited_messages"]
+
+    out: dict[str, Any] = {
+        "customer_id": case["cid"],
+        "date": case["day"],
+        "supervisor_verdict": case.get("supervisor_verdict") or "误报",
+    }
+    if case.get("false_positive_reason"):
+        out["false_positive_reason"] = case["false_positive_reason"]
+    if case.get("supervisor_corrected_types"):
+        out["supervisor_corrected_types"] = case["supervisor_corrected_types"]
+    out["initial_student_rolling_input"] = rolling_section
+    out["initial_student_tool_queries"] = {
+        "queried_alert_types": case.get("queried_alert_types") or [],
+        "recalled_evidence_message_ids": case.get("recalled_evidence_ids") or [],
+    }
+    out["initial_student_false_positive_output"] = fp_out
+    return out
+
+
+def _extract_teacher_usage(resp: Any) -> dict[str, int]:
+    usage = getattr(resp, "usage_metadata", None) or {}
+    if not usage:
+        usage = (getattr(resp, "response_metadata", {}) or {}).get("token_usage", {})
+    in_tokens = int(usage.get("input_tokens", usage.get("prompt_tokens")) or 0)
+    out_tokens = int(usage.get("output_tokens", usage.get("completion_tokens")) or 0)
+    tot_tokens = int(usage.get("total_tokens") or (in_tokens + out_tokens))
+    cached_tokens = int(
+        (usage.get("input_token_details") or {}).get("cache_read", 0)
+        or (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        or 0
+    )
+    return {
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+        "total_tokens": tot_tokens,
+        "cached_tokens": cached_tokens,
+    }
 
 
 def invoke_teacher_review(
@@ -273,13 +394,15 @@ def invoke_teacher_review(
     harmful_cases: list[dict[str, Any]],
     attempt_no: int = 1,
     rework_history: list[dict[str, Any]] | None = None,
-) -> dict[str, str]:
-    """调用教师模型（默认 qwen4-max, thinking_level='high'）修改目标规则条例。"""
+    preformatted_cases_json: str | None = None,
+) -> dict[str, Any]:
+    """调用教师模型（默认 qwen4-max, thinking_level='medium'）修改目标规则条例。"""
     t_cfg = config.get("teacher_model") or {}
     thresh_cfg = config.get("thresholds") or {}
-    max_rework = max(1, int(thresh_cfg.get("max_rework_attempts", 5)))
+    max_rework = max(1, int(thresh_cfg.get("max_rework_attempts", 3)))
     model_name = str(os.getenv("TEACHER_MODEL") or t_cfg.get("model_name") or DEFAULT_TEACHER_MODEL).strip()
-    thinking_level = str(t_cfg.get("thinking_level") or "high").strip()
+    thinking_level = str(t_cfg.get("thinking_level") or "medium").strip()
+    max_tokens = int(t_cfg.get("max_tokens", 8192))
     temperature = float(t_cfg.get("temperature", 0.2))
     sys_prompt = (
         str(t_cfg.get("system_prompt") or "")
@@ -289,33 +412,15 @@ def invoke_teacher_review(
     )
     user_tpl = str(t_cfg.get("user_prompt_template") or "").strip()
 
-    cases_for_prompt = [
-        {
-            "customer_id": c["cid"],
-            "date": c["day"],
-            "supervisor_verdict": c.get("supervisor_verdict") or "误报",
-            **(
-                {"supervisor_corrected_types": c["supervisor_corrected_types"]}
-                if c.get("supervisor_corrected_types")
-                else {}
-            ),
-            "initial_student_rolling_input": c.get("initial_student_rolling_input")
-            or {
-                "day_summary": c.get("day_summary", ""),
-                "messages": (c.get("day_full_chat_messages") or [])[:50],
-            },
-            "initial_student_tool_queries": {
-                "queried_alert_types": c.get("queried_alert_types") or [],
-                "recalled_evidence_message_ids": c.get("recalled_evidence_ids") or [],
-            },
-            "initial_student_false_positive_output": {
-                "predicted_type": c.get("predicted_type"),
-                "predicted_details": c.get("predicted_details"),
-                "cited_messages": c.get("cited_messages") or [],
-            },
-        }
-        for c in harmful_cases
-    ]
+    harmful_cases_json = (
+        preformatted_cases_json
+        if preformatted_cases_json is not None
+        else json.dumps(
+            [_compact_case_for_teacher(c) for c in harmful_cases],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
 
     fmt_kwargs = {
         "attempt_no": attempt_no,
@@ -325,7 +430,7 @@ def invoke_teacher_review(
         "rule_content": rule_content,
         "rule_count": rule_count,
         "full_rules_yaml": full_rules_yaml,
-        "harmful_cases_json": json.dumps(cases_for_prompt, ensure_ascii=False, indent=2),
+        "harmful_cases_json": harmful_cases_json,
         "rework_error_history": _format_rework_error_history(rework_history or []),
     }
     user_prompt = user_tpl.format(**fmt_kwargs)
@@ -340,15 +445,22 @@ def invoke_teacher_review(
         "timeout": DEFAULT_TIMEOUT,
         "max_retries": 0,
     }
+    if max_tokens > 0:
+        llm_kwargs["max_tokens"] = max_tokens
     lower_model = model_name.lower()
     if thinking_level:
+        thinking_off = thinking_level.lower() in {"none", "off", "false", "0"}
         if "qwen" in lower_model:
-            llm_kwargs["extra_body"] = {"enable_thinking": True}
-            llm_kwargs["reasoning_effort"] = thinking_level
+            if thinking_off:
+                llm_kwargs["extra_body"] = {"enable_thinking": False}
+            else:
+                llm_kwargs["extra_body"] = {"enable_thinking": True}
+                llm_kwargs["reasoning_effort"] = thinking_level
         elif "deepseek" in lower_model:
-            llm_kwargs["extra_body"] = {"enable_thinking": True}
+            llm_kwargs["extra_body"] = {"enable_thinking": not thinking_off}
     llm = ChatOpenAI(**llm_kwargs)
 
+    started = time.perf_counter()
     resp: Any = None
     transient_retries = 0
     access_denied_retries = 0
@@ -369,7 +481,10 @@ def invoke_teacher_review(
                 time.sleep(2 * transient_retries)
             else:
                 raise
+    elapsed_seconds = round(time.perf_counter() - started, 3)
     raw_text = response_text(resp)
+    usage_stats = _extract_teacher_usage(resp)
+    usage_stats["elapsed_seconds"] = elapsed_seconds
 
     try:
         parsed = parse_json(raw_text)
@@ -382,6 +497,7 @@ def invoke_teacher_review(
     return {
         "new_content": clean_new,
         "diagnosis": diagnosis,
+        "usage": usage_stats,
     }
 
 
@@ -391,7 +507,7 @@ def rework_rule_by_hook(
     yaml_path: Path | str = DEFAULT_YAML_PATH,
     config_path: Path | str = DEFAULT_CONFIG_PATH,
 ) -> dict[str, Any] | None:
-    """对单条 count 达到触发阈值的规则执行教师修改与最多 max_rework_attempts (默认 5) 次沙盒重试。"""
+    """对单条 count 达到触发阈值的规则执行教师修改与最多 max_rework_attempts (默认 3) 次沙盒重试。"""
     with _HOOK_LOCK:
         if rule_id in _ACTIVE_HOOK_RULES:
             return None
@@ -402,8 +518,13 @@ def rework_rule_by_hook(
         init_patrol_table(db_path)
 
         t_cfg = config.get("thresholds") or {}
-        max_rework = max(1, int(t_cfg.get("max_rework_attempts", 5)))
+        v_cfg = config.get("verification") or {}
+        max_rework = max(1, int(t_cfg.get("max_rework_attempts", 3)))
+        max_harmful_cases = int(t_cfg.get("max_harmful_cases", 5))
+        max_rule_chars = int(t_cfg.get("max_rule_chars", 100))
         reset_count = int(t_cfg.get("reset_count", 0))
+        random_count = int(v_cfg.get("random_sample_count", 2))
+        seed = int(v_cfg.get("random_seed", 42))
 
         with connect_db(db_path, read_only=True) as con:
             rule_row = con.execute(
@@ -428,10 +549,36 @@ def rework_rule_by_hook(
             str(rule_row[4]),
         )
         full_rules_yaml = _render_rules_yaml_str(active_rule_rows)
-        harmful_cases = load_harmful_cases_for_rule(rid, atype, src_cids_str, db_path=db_path)
+        harmful_cases = load_harmful_cases_for_rule(
+            rid, atype, src_cids_str, db_path=db_path, max_cases=max_harmful_cases
+        )
+        preformatted_cases_json = json.dumps(
+            [_compact_case_for_teacher(c) for c in harmful_cases],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        runnable_harmful = [c for c in harmful_cases if c.get("state_before")]
+        exclude_keys = {(c["cid"], c["day"]) for c in runnable_harmful}
+        preloaded_random_samples = load_random_verification_slices(
+            exclude_keys, limit=random_count, seed=seed, db_path=db_path
+        )
+        needed_cids = sorted({c["cid"] for c in runnable_harmful} | {s["cid"] for s in preloaded_random_samples})
+        preloaded_samples_map: dict[str, dict[str, Any]] = {}
+        for cid in needed_cids:
+            pl = load_customer_payload(cid, db_path=db_path)
+            if pl:
+                preloaded_samples_map[cid] = pl
 
         rework_history: list[dict[str, Any]] = []
+        seen_candidates: set[str] = set()
         applied_rec: dict[str, Any] | None = None
+        total_teacher_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "cached_tokens": 0,
+            "elapsed_seconds": 0.0,
+        }
 
         for attempt in range(1, max_rework + 1):
             review_out = invoke_teacher_review(
@@ -444,15 +591,54 @@ def rework_rule_by_hook(
                 harmful_cases=harmful_cases,
                 attempt_no=attempt,
                 rework_history=rework_history,
+                preformatted_cases_json=preformatted_cases_json,
             )
+            u = review_out.get("usage") or {}
+            for tk in ("input_tokens", "output_tokens", "total_tokens", "cached_tokens"):
+                total_teacher_usage[tk] += int(u.get(tk) or 0)
+            total_teacher_usage["elapsed_seconds"] = round(
+                float(total_teacher_usage["elapsed_seconds"]) + float(u.get("elapsed_seconds") or 0.0),
+                3,
+            )
+
             cand_content = review_out["new_content"] or old_content
             diagnosis = review_out["diagnosis"]
 
-            sandbox_yaml = _render_sandbox_yaml(active_rule_rows, rid, cand_content)
-            try:
-                ver_res = verify_candidate_yaml(db_path, sandbox_yaml, rid, atype, harmful_cases, config)
-            finally:
-                sandbox_yaml.unlink(missing_ok=True)
+            skip_reason = ""
+            if not review_out["new_content"] or cand_content == old_content:
+                skip_reason = "未生成有效新规则（空输出或与原规则完全一致），跳过沙盒验证"
+            elif max_rule_chars > 0 and len(cand_content) > max_rule_chars:
+                skip_reason = f"候选规则字数超限（{len(cand_content)} > {max_rule_chars} 字），跳过沙盒验证"
+            elif cand_content in seen_candidates:
+                skip_reason = "候选规则与前序已验证失败的规则完全一致，跳过重复沙盒验证"
+            seen_candidates.add(cand_content)
+
+            if skip_reason:
+                ver_res = {
+                    "harmful_cases_checked": 0,
+                    "harmful_cases_passed": False,
+                    "harmful_details": [],
+                    "random_cases_checked": 0,
+                    "random_cases_passed": False,
+                    "random_details": [],
+                    "all_passed": False,
+                    "failure_reason": skip_reason,
+                }
+            else:
+                sandbox_yaml = _render_sandbox_yaml(active_rule_rows, rid, cand_content)
+                try:
+                    ver_res = verify_candidate_yaml(
+                        db_path,
+                        sandbox_yaml,
+                        rid,
+                        atype,
+                        harmful_cases,
+                        config,
+                        preloaded_random_samples=preloaded_random_samples,
+                        preloaded_samples_map=preloaded_samples_map,
+                    )
+                finally:
+                    sandbox_yaml.unlink(missing_ok=True)
 
             rec = {
                 "attempt": attempt,
@@ -461,6 +647,7 @@ def rework_rule_by_hook(
                 "all_passed": ver_res["all_passed"],
                 "harmful_details": ver_res["harmful_details"],
                 "random_details": ver_res["random_details"],
+                **({"failure_reason": skip_reason} if skip_reason else {}),
                 "verification": ver_res,
             }
             rework_history.append(rec)
@@ -506,6 +693,7 @@ def rework_rule_by_hook(
                 "all_passed": h["all_passed"],
                 "harmful_details": h["harmful_details"],
                 "random_details": h["random_details"],
+                **({"failure_reason": h["failure_reason"]} if h.get("failure_reason") else {}),
             }
             for h in rework_history
         ]
@@ -546,6 +734,14 @@ def rework_rule_by_hook(
                 ],
             )
 
+        print(
+            f"[Rule Hook] rule_id={rid}, status={final_status}, attempts={len(rework_history)}, "
+            f"cases={len(harmful_cases)}, teacher_tokens={total_teacher_usage['total_tokens']} "
+            f"(in={total_teacher_usage['input_tokens']}, cached={total_teacher_usage['cached_tokens']}, "
+            f"out={total_teacher_usage['output_tokens']}), elapsed={total_teacher_usage['elapsed_seconds']}s",
+            flush=True,
+        )
+
         return {
             "patrol_id": patrol_id,
             "rule_id": rid,
@@ -557,6 +753,7 @@ def rework_rule_by_hook(
             "new_content": new_content,
             "diagnosis": diagnosis,
             "verification": ver_res,
+            "teacher_usage": total_teacher_usage,
             "final_status": final_status,
         }
     finally:

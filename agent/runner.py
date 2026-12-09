@@ -114,6 +114,7 @@ def invoke_rolling_with_metrics(
     last_validation_error: str | None = None,
     queried_alert_types: set[str] | None = None,
     multi_label: bool = MULTI_LABEL,
+    prior_feedbacks: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """核心流水线驱动：带正交检索工具、受控 ReAct 熔断与语法自愈的滚动分析。"""
     api_key, model_name = load_agent_env()
@@ -147,7 +148,14 @@ def invoke_rolling_with_metrics(
         response_format=response_format,
     )
 
-    request = build_rolling_input(day, payload, previous_snapshot, current_state, multi_label=multi_label)
+    request = build_rolling_input(
+        day,
+        payload,
+        previous_snapshot,
+        current_state,
+        multi_label=multi_label,
+        prior_feedbacks=prior_feedbacks,
+    )
     human_content = build_rolling_human_content(request, last_validation_error, multi_label=multi_label)
     started = time.perf_counter()
     model_retry_count = 0
@@ -305,6 +313,7 @@ def run_single_slice(
     multi_label: bool = MULTI_LABEL,
     enable_tools: bool = True,
     previous_snapshot: dict[str, Any] | None = None,
+    prior_feedbacks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """统一单切片生产与沙盒推理入口（内置最多 3 次门禁自愈重试与状态机演进）。"""
     messages = payload["days"][day]
@@ -337,6 +346,7 @@ def run_single_slice(
                 last_validation_error=feedback,
                 queried_alert_types=queried_types,
                 multi_label=multi_label,
+                prior_feedbacks=prior_feedbacks,
             )
             validate_model_output(
                 result,
@@ -376,6 +386,7 @@ def run_single_slice(
         "day": day,
         "predicted_alert_type": pred_types[0] if pred_types else None,
         "predicted_alert_types": pred_types,
+        "re_escalated": bool(alert_obj.get("re_escalated", False)) if alert_obj else False,
         "owner": alert_obj.get("owner") if alert_obj else None,
         "detected_at": alert_obj.get("detected_at") if alert_obj else None,
         "predicted_alert_details": alert_obj.get("details") if alert_obj else None,

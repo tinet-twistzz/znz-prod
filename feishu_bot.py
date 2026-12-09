@@ -20,6 +20,8 @@ import lark_oapi as lark
 import yaml
 from lark_oapi.api.bitable.v1 import (
     AppTableField,
+    AppTableFieldProperty,
+    AppTableFieldPropertyOption,
     AppTableRecord,
     Condition,
     CreateAppTableFieldRequest,
@@ -144,13 +146,46 @@ def _format_field_value(raw_val: Any, fmt: str | None = None, for_card: bool = F
         if not s or not for_card or s.startswith("<at "):
             return s
         if s.startswith(("ou_", "on_")):
-            return f'<at id="{s}"></at>'
+            return f"<at id={s}></at>"
         if "@" in s:
-            return f'<at email="{s}"></at>'
+            return f"<at email={s}></at>"
         return s
     if isinstance(raw_val, list):
         return " / ".join(str(x) for x in raw_val if x)
     return str(raw_val)
+
+
+def _get_fp_reason_config(
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> tuple[str, str, list[str], str]:
+    """读取误报快捷原因字段名、显示标题、候选项及对应的评估按钮名称。"""
+    cfg = load_card_config(config_path)
+    cb_cfg = cfg.get("callback") or {}
+    d_cfg = cfg.get("dedup") or {}
+    fp_field_name = str(cb_cfg.get("false_positive_reason_field_name") or "false_positive_reason").strip()
+    fp_label = str(cb_cfg.get("false_positive_reason_label") or "误报原因").strip()
+    raw_reasons = cb_cfg.get("false_positive_reasons") or []
+    fp_reasons = [str(r).strip() for r in raw_reasons if str(r).strip()]
+    fp_verdict = str(d_cfg.get("false_positive_verdict") or "误报").strip()
+    return fp_field_name, fp_label, fp_reasons, fp_verdict
+
+
+def get_deferred_feedback_settings(
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> tuple[str, int, bool]:
+    """读取“暂不发起”反馈随访窗口与升级重发开关（支持热加载）。"""
+    cfg = load_card_config(config_path)
+    d_cfg = cfg.get("dedup") or {}
+    if not isinstance(d_cfg, dict):
+        return "暂不发起", 7, True
+    deferred_verdict = str(d_cfg.get("deferred_verdict") or "暂不发起").strip()
+    raw_days = d_cfg.get("deferred_mute_days", 7)
+    try:
+        mute_days = int(raw_days) if raw_days is not None else 7
+    except (TypeError, ValueError):
+        mute_days = 7
+    allow_re_escalation = bool(d_cfg.get("deferred_allow_re_escalation", True))
+    return deferred_verdict, mute_days, allow_re_escalation
 
 
 def resolve_at_target(
@@ -248,11 +283,13 @@ def build_alert_card(
     evaluated_at: str | None = None,
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
     receive_id: str | None = None,
+    card_schema: str = "2.0",
 ) -> dict[str, Any]:
-    """完全基于 feishu_card_config.yaml 动态组装飞书交互卡片。"""
+    """完全基于 feishu_card_config.yaml 动态组装飞书交互卡片（默认输出 Card JSON 2.0，支持 1.0 旧卡回调兼容）。"""
     cfg = load_card_config(config_path)
     header_cfg = cfg.get("card_header") or {}
     cb_cfg = cfg.get("callback") or {}
+    use_v2 = str(card_schema or "2.0").strip() == "2.0"
 
     enriched_data, at_role_key, at_target = _enrich_at_target(alert_data, receive_id=receive_id, config_path=config_path)
 
@@ -301,16 +338,23 @@ def build_alert_card(
         sep = "\n" if "\n" in val_str else ""
         lines.append(f"**{display_label}**：{sep}{val_str}")
 
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "div",
-            "text": {
-                "tag": "lark_md",
-                "content": "\n".join(lines),
+    body_content = "\n".join(lines)
+    if use_v2:
+        elements: list[dict[str, Any]] = [
+            {"tag": "markdown", "content": body_content},
+            {"tag": "hr"},
+        ]
+    else:
+        elements = [
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": body_content,
+                },
             },
-        },
-        {"tag": "hr"},
-    ]
+            {"tag": "hr"},
+        ]
 
     raw_rids = alert_data.get("rule_ids")
     if isinstance(raw_rids, str):
@@ -324,9 +368,11 @@ def build_alert_card(
         rule_ids_list = []
 
     verdict_field_name = str(cb_cfg.get("verdict_field_name") or "supervisor_verdict").strip()
+    type_field_name = str(cb_cfg.get("type_field_name") or "alert_type").strip()
     type_label = str(cb_cfg.get("type_label") or "调整预警类型（可选）").strip()
     verdict_label = str(cb_cfg.get("label") or "意见").strip()
     time_label = str(cb_cfg.get("time_label") or "评估时间").strip()
+    fp_reason_field_name, fp_reason_label, fp_reasons, fp_verdict_name = _get_fp_reason_config(config_path)
     options_cfg = cb_cfg.get("options") or []
     raw_type_opts = cb_cfg.get("type_options") or list(DEFAULT_ALERT_OWNER_BY_TYPE.keys())
     type_options: list[str] = [str(t).strip() for t in raw_type_opts if str(t).strip()]
@@ -364,21 +410,34 @@ def build_alert_card(
         else:
             types_str = f"**预警类型**：{' / '.join(current_types)}\n"
         eval_day_str = _format_eval_day(evaluated_at)
-        elements.append(
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": (
-                        f"{types_str}"
-                        f"**{verdict_label}**：**{supervisor_verdict}**{rids_str}\n"
-                        f"**{time_label}**：{eval_day_str}"
-                    ),
-                },
-            }
+        fp_reason_val = str(enriched_data.get("false_positive_reason") or "").strip()
+        fp_reason_str = (
+            f"\n**{fp_reason_label}**：{fp_reason_val}"
+            if (fp_reason_val and supervisor_verdict == fp_verdict_name)
+            else ""
         )
+        eval_content = (
+            f"{types_str}"
+            f"**{verdict_label}**：**{supervisor_verdict}**"
+            f"{fp_reason_str}"
+            f"{rids_str}\n"
+            f"**{time_label}**：{eval_day_str}"
+        )
+        if use_v2:
+            elements.append({"tag": "markdown", "content": eval_content})
+        else:
+            elements.append(
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": eval_content,
+                    },
+                }
+            )
     else:
         base_ctx: dict[str, Any] = {
+            "card_schema": "2.0" if use_v2 else "1.0",
             "alert_id": alert_id,
             "customer_id": customer_id,
             "customer_name": str(enriched_data.get("customer_name") or ""),
@@ -392,63 +451,186 @@ def build_alert_card(
         }
         if at_role_key and at_target:
             base_ctx[at_role_key] = at_target
-        if type_options:
-            multi_hint = (
-                f"（当前命中多标签：{' / '.join(current_types)}）"
-                if len(current_types) > 1
-                else ""
-            )
-            select_element: dict[str, Any] = {
-                "tag": "select_static",
-                "placeholder": {"tag": "plain_text", "content": "选择或修改预警类型"},
-                "value": {**base_ctx, "action_type": "change_type"},
-                "options": [
+        multi_hint = (
+            f"（当前命中多标签：{' / '.join(current_types)}）"
+            if len(current_types) > 1
+            else ""
+        )
+        if use_v2:
+            form_elements: list[dict[str, Any]] = []
+            if type_options:
+                select_element: dict[str, Any] = {
+                    "tag": "select_static",
+                    "element_id": "sel_alert_type",
+                    "name": type_field_name,
+                    "type": "default",
+                    "required": False,
+                    "width": "fill",
+                    "placeholder": {"tag": "plain_text", "content": "选择或修改预警类型"},
+                    "options": [
+                        {
+                            "text": {"tag": "plain_text", "content": t_opt},
+                            "value": t_opt,
+                        }
+                        for t_opt in type_options
+                    ],
+                }
+                if current_types and current_types[0] in type_options:
+                    select_element["initial_option"] = current_types[0]
+                form_elements.append(
+                    {"tag": "markdown", "content": f"**{type_label}**：{multi_hint}"}
+                )
+                form_elements.append(select_element)
+            if fp_reasons:
+                form_elements.append(
                     {
-                        "text": {"tag": "plain_text", "content": t_opt},
-                        "value": t_opt,
+                        "tag": "markdown",
+                        "content": f"**{fp_reason_label}**：",
                     }
-                    for t_opt in type_options
-                ],
-            }
-            if current_types and current_types[0] in type_options:
-                select_element["initial_option"] = current_types[0]
+                )
+                form_elements.append(
+                    {
+                        "tag": "select_static",
+                        "element_id": "sel_fp_reason",
+                        "name": fp_reason_field_name,
+                        "type": "default",
+                        "required": False,
+                        "width": "fill",
+                        "placeholder": {"tag": "plain_text", "content": f"选择{fp_reason_label}（选填）"},
+                        "options": [
+                            {
+                                "text": {"tag": "plain_text", "content": r_opt},
+                                "value": r_opt,
+                            }
+                            for r_opt in fp_reasons
+                        ],
+                    }
+                )
+            btn_columns: list[dict[str, Any]] = []
+            for idx, opt in enumerate(options_cfg):
+                if not isinstance(opt, dict):
+                    continue
+                btn_text = str(opt.get("text") or opt.get("value") or "").strip()
+                btn_val = str(opt.get("value") or btn_text).strip()
+                btn_style = str(opt.get("style") or "default").strip()
+                if not btn_text:
+                    continue
+                btn_columns.append(
+                    {
+                        "tag": "column",
+                        "element_id": f"btn_col_{idx}",
+                        "width": "weighted",
+                        "weight": 1,
+                        "vertical_align": "center",
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "element_id": f"btn_opt_{idx}",
+                                "name": f"btn_opt_{idx}",
+                                "text": {"tag": "plain_text", "content": btn_text},
+                                "type": btn_style,
+                                "width": "fill",
+                                "form_action_type": "submit",
+                                "behaviors": [
+                                    {
+                                        "type": "callback",
+                                        "value": {**base_ctx, verdict_field_name: btn_val},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            if btn_columns:
+                form_elements.append({"tag": "markdown", "content": f"**{verdict_label}**："})
+                form_elements.append(
+                    {
+                        "tag": "column_set",
+                        "element_id": "btn_col_set",
+                        "horizontal_spacing": "small",
+                        "columns": btn_columns,
+                    }
+                )
+                elements.append(
+                    {
+                        "tag": "form",
+                        "element_id": "eval_form_el",
+                        "name": "eval_form",
+                        "direction": "vertical",
+                        "elements": form_elements,
+                    }
+                )
+            else:
+                elements.extend(form_elements)
+        else:
+            if type_options:
+                select_element = {
+                    "tag": "select_static",
+                    "placeholder": {"tag": "plain_text", "content": "选择或修改预警类型"},
+                    "value": {**base_ctx, "action_type": "change_type"},
+                    "options": [
+                        {
+                            "text": {"tag": "plain_text", "content": t_opt},
+                            "value": t_opt,
+                        }
+                        for t_opt in type_options
+                    ],
+                }
+                if current_types and current_types[0] in type_options:
+                    select_element["initial_option"] = current_types[0]
+                elements.append(
+                    {
+                        "tag": "div",
+                        "text": {"tag": "lark_md", "content": f"**{type_label}**：{multi_hint}"},
+                    }
+                )
+                elements.append(
+                    {
+                        "tag": "action",
+                        "actions": [select_element],
+                    }
+                )
             elements.append(
                 {
                     "tag": "div",
-                    "text": {"tag": "lark_md", "content": f"**{type_label}**：{multi_hint}"},
+                    "text": {"tag": "lark_md", "content": f"**{verdict_label}**："},
                 }
             )
-            elements.append(
-                {
-                    "tag": "action",
-                    "actions": [select_element],
-                }
-            )
-        elements.append(
-            {
-                "tag": "div",
-                "text": {"tag": "lark_md", "content": f"**{verdict_label}**："},
-            }
-        )
-        buttons: list[dict[str, Any]] = []
-        for opt in options_cfg:
-            if not isinstance(opt, dict):
-                continue
-            btn_text = str(opt.get("text") or opt.get("value") or "").strip()
-            btn_val = str(opt.get("value") or btn_text).strip()
-            btn_style = str(opt.get("style") or "default").strip()
-            if btn_text:
-                buttons.append(
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": btn_text},
-                        "type": btn_style,
-                        "value": {**base_ctx, verdict_field_name: btn_val},
-                    }
-                )
-        if buttons:
-            elements.append({"tag": "action", "actions": buttons})
+            buttons: list[dict[str, Any]] = []
+            for opt in options_cfg:
+                if not isinstance(opt, dict):
+                    continue
+                btn_text = str(opt.get("text") or opt.get("value") or "").strip()
+                btn_val = str(opt.get("value") or btn_text).strip()
+                btn_style = str(opt.get("style") or "default").strip()
+                if btn_text:
+                    buttons.append(
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": btn_text},
+                            "type": btn_style,
+                            "value": {**base_ctx, verdict_field_name: btn_val},
+                        }
+                    )
+            if buttons:
+                elements.append({"tag": "action", "actions": buttons})
 
+    if use_v2:
+        return {
+            "schema": "2.0",
+            "config": {"update_multi": True},
+            "header": {
+                "template": header_template,
+                "title": {
+                    "tag": "plain_text",
+                    "content": str(header_cfg.get("title") or "群服务预警"),
+                },
+            },
+            "body": {
+                "direction": "vertical",
+                "elements": elements,
+            },
+        }
     return {
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
@@ -538,7 +720,7 @@ def _revert_verdict_scores(
                     pass
 
 
-_BITABLE_SCHEMA_READY: set[tuple[str, str]] = set()
+_BITABLE_SCHEMA_READY: set[tuple[str, str, str, str, str]] = set()
 
 
 def _parse_json_or_list(raw: Any) -> list[str]:
@@ -575,7 +757,12 @@ def ensure_bitable_schema(
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
 ) -> None:
     """确保多维表格具备完整的标准表头列（幂等检查与自动创建）。"""
-    cache_key = (app_token, table_id)
+    cfg = load_card_config(config_path)
+    cb_cfg = cfg.get("callback") or {}
+    verdict_label = str(cb_cfg.get("label") or "意见").strip()
+    time_label = str(cb_cfg.get("time_label") or "评估时间").strip()
+    _, fp_reason_label, _, _ = _get_fp_reason_config(config_path)
+    cache_key = (app_token, table_id, verdict_label, time_label, fp_reason_label)
     if cache_key in _BITABLE_SCHEMA_READY:
         return
     with _SCHEMA_LOCK:
@@ -615,6 +802,7 @@ def _ensure_bitable_schema_locked(
     cb_cfg = cfg.get("callback") or {}
     verdict_label = str(cb_cfg.get("label") or "意见").strip()
     time_label = str(cb_cfg.get("time_label") or "评估时间").strip()
+    _, fp_reason_label, fp_reasons, _ = _get_fp_reason_config(config_path)
 
     desired_cols: list[tuple[str, int]] = [
         ("客户名称", 1),
@@ -627,16 +815,24 @@ def _ensure_bitable_schema_locked(
         ("主管", 1),
         ("预警细节", 1),
         (verdict_label, 3),
+        (fp_reason_label, 3),
         (time_label, 1),
         ("关联规则标签", 1),
     ]
     for col_name, col_type in desired_cols:
         if col_name not in existing_names:
+            field_builder = AppTableField.builder().field_name(col_name).type(col_type)
+            if col_name == fp_reason_label and fp_reasons:
+                field_builder = field_builder.property(
+                    AppTableFieldProperty.builder()
+                    .options([AppTableFieldPropertyOption.builder().name(opt).build() for opt in fp_reasons])
+                    .build()
+                )
             client.bitable.v1.app_table_field.create(
                 CreateAppTableFieldRequest.builder()
                 .app_token(app_token)
                 .table_id(table_id)
-                .request_body(AppTableField.builder().field_name(col_name).type(col_type).build())
+                .request_body(field_builder.build())
                 .build()
             )
     return True
@@ -651,6 +847,7 @@ def _build_bitable_fields(
     cb_cfg = cfg.get("callback") or {}
     verdict_label = str(cb_cfg.get("label") or "意见").strip()
     time_label = str(cb_cfg.get("time_label") or "评估时间").strip()
+    _, fp_reason_label, _, fp_verdict_name = _get_fp_reason_config(config_path)
 
     cid = str(record_data.get("customer_id") or "")
     adate = str(record_data.get("analysis_date") or "")
@@ -659,6 +856,8 @@ def _build_bitable_fields(
     rids_list = _parse_json_or_list(record_data.get("rule_ids"))
     owner_raw = str(record_data.get("owner") or "advisor").strip()
     verdict_val = str(record_data.get("supervisor_verdict") or "").strip() or pending_verdict
+    raw_fp_reason = str(record_data.get("false_positive_reason") or "").strip()
+    fp_reason_val = raw_fp_reason if (raw_fp_reason and verdict_val == fp_verdict_name) else None
     at_role_key, at_target = resolve_at_target(record_data, config_path=config_path)
     advisor_val = at_target if at_role_key == "advisor" else ""
     sup_val = at_target if at_role_key == "supervisor" else ""
@@ -675,6 +874,7 @@ def _build_bitable_fields(
         "主管": sup_val,
         "预警细节": str(record_data.get("details") or ""),
         verdict_label: verdict_val,
+        fp_reason_label: fp_reason_val,
         time_label: str(record_data.get("evaluated_at") or ""),
         "关联规则标签": " / ".join(rids_list),
     }
@@ -807,7 +1007,7 @@ def sync_all_db_alerts_to_bitable(
         "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
         "analysis_date", "types", "original_types", "owner", "message_ids",
         "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
-        "advisor", "supervisor", "receive_id",
+        "advisor", "supervisor", "receive_id", "false_positive_reason",
     ]
     with connect_db(db_path, read_only=True) as con:
         rows = con.execute(
@@ -815,7 +1015,7 @@ def sync_all_db_alerts_to_bitable(
             SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
                    analysis_date, types, original_types, owner, message_ids,
                    rule_ids, supervisor_verdict, applied_score_delta, details,
-                   advisor, supervisor, receive_id
+                   advisor, supervisor, receive_id, false_positive_reason
             FROM feishu_alert_feedback
             ORDER BY analysis_date ASC, alert_id ASC
             """
@@ -881,6 +1081,7 @@ def save_alert_to_db(
     eff_verdict = alert_data.get("supervisor_verdict")
     eff_eval_at = alert_data.get("evaluated_at")
     eff_applied_delta: int | None = None
+    eff_fp_reason: str | None = str(alert_data.get("false_positive_reason") or "").strip() or None
     types_json = json.dumps(types_val, ensure_ascii=False) if not isinstance(types_val, str) else types_val
     eff_orig_types: str | None = types_json
     advisor_val = str(alert_data.get("advisor") or "").strip() or None
@@ -893,7 +1094,7 @@ def save_alert_to_db(
         with connect_db(db_path) as con:
             with _db_tx(con):
                 existing = con.execute(
-                    f"SELECT supervisor_verdict, evaluated_at, rule_ids, applied_score_delta, original_types, types FROM feishu_alert_feedback WHERE alert_id = %s{_for_update(con)}",
+                    f"SELECT supervisor_verdict, evaluated_at, rule_ids, applied_score_delta, original_types, types, false_positive_reason FROM feishu_alert_feedback WHERE alert_id = %s{_for_update(con)}",
                     [alert_id],
                 ).fetchone()
 
@@ -911,6 +1112,8 @@ def save_alert_to_db(
                             eff_orig_types = existing[4]
                         if existing[5]:
                             types_json = existing[5]
+                        if existing[6]:
+                            eff_fp_reason = str(existing[6]).strip() or None
                     else:
                         _revert_verdict_scores(
                             con,
@@ -928,9 +1131,10 @@ def save_alert_to_db(
                         alert_id, customer_id, customer_name, group_id,
                         evaluated_at, analysis_date, types, original_types, owner,
                         message_ids, rule_ids, supervisor_verdict, applied_score_delta,
-                        details, feishu_message_id, advisor, supervisor, receive_id
+                        details, feishu_message_id, advisor, supervisor, receive_id,
+                        false_positive_reason
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     ON CONFLICT (alert_id) DO UPDATE SET
                         customer_id = EXCLUDED.customer_id,
@@ -961,7 +1165,8 @@ def save_alert_to_db(
                         receive_id = COALESCE(
                             NULLIF(EXCLUDED.receive_id, ''),
                             feishu_alert_feedback.receive_id
-                        )
+                        ),
+                        false_positive_reason = EXCLUDED.false_positive_reason
                     """,
                     [
                         alert_id,
@@ -982,6 +1187,7 @@ def save_alert_to_db(
                         advisor_val,
                         supervisor_val,
                         receive_id_val,
+                        eff_fp_reason,
                     ],
                 )
     except Exception as exc:
@@ -997,6 +1203,7 @@ def save_alert_to_db(
                 "types": _parse_json_or_list(types_json),
                 "rule_ids": rule_ids_val,
                 "supervisor_verdict": eff_verdict,
+                "false_positive_reason": eff_fp_reason,
                 "evaluated_at": eff_eval_at,
             },
             config_path=config_path,
@@ -1008,7 +1215,7 @@ _ALERT_FEEDBACK_COLS = (
     "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
     "analysis_date", "types", "original_types", "owner", "message_ids",
     "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
-    "advisor", "supervisor", "receive_id",
+    "advisor", "supervisor", "receive_id", "false_positive_reason",
 )
 
 
@@ -1031,7 +1238,7 @@ def _fetch_alert_feedback_record(con: Any, alert_id: str) -> dict[str, Any] | No
         SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
                analysis_date, types, original_types, owner, message_ids,
                rule_ids, supervisor_verdict, applied_score_delta, details,
-               advisor, supervisor, receive_id
+               advisor, supervisor, receive_id, false_positive_reason
         FROM feishu_alert_feedback
         WHERE alert_id = %s
         """,
@@ -1076,10 +1283,14 @@ def update_supervisor_verdict(
     sync_bitable_async: bool = True,
     lock_after_eval: bool = False,
     fallback_record: dict[str, Any] | None = None,
+    false_positive_reason: str | None = None,
 ) -> dict[str, Any] | None:
     """更新指定预警的评估结果，修改规则 count（原类型发起预警+1，改类型后发起预警-1，暂不发起0，误报-1），并在到达阈值时触发 Hook。"""
     init_production_db(db_path)
     max_count, trigger_count = _get_patrol_thresholds(patrol_config_path)
+    _, _, _, fp_verdict_name = _get_fp_reason_config(config_path)
+    raw_fp = str(false_positive_reason or "").strip()
+    norm_fp_reason: str | None = raw_fp if (raw_fp and supervisor_verdict == fp_verdict_name) else None
     evaluated_at = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
     triggered_rids: list[str] = []
 
@@ -1163,24 +1374,26 @@ def update_supervisor_verdict(
 
             if norm_types_override:
                 con.execute(
-                    "UPDATE feishu_alert_feedback SET supervisor_verdict = %s, evaluated_at = %s, types = %s, original_types = COALESCE(original_types, %s), applied_score_delta = %s WHERE alert_id = %s",
+                    "UPDATE feishu_alert_feedback SET supervisor_verdict = %s, evaluated_at = %s, types = %s, original_types = COALESCE(original_types, %s), applied_score_delta = %s, false_positive_reason = %s WHERE alert_id = %s",
                     [
                         supervisor_verdict,
                         evaluated_at,
                         json.dumps(norm_types_override, ensure_ascii=False),
                         json.dumps(norm_orig_types, ensure_ascii=False) if norm_orig_types else None,
                         applied_delta,
+                        norm_fp_reason,
                         alert_id,
                     ],
                 )
             else:
                 con.execute(
-                    "UPDATE feishu_alert_feedback SET supervisor_verdict = %s, evaluated_at = %s, original_types = COALESCE(original_types, %s), applied_score_delta = %s WHERE alert_id = %s",
+                    "UPDATE feishu_alert_feedback SET supervisor_verdict = %s, evaluated_at = %s, original_types = COALESCE(original_types, %s), applied_score_delta = %s, false_positive_reason = %s WHERE alert_id = %s",
                     [
                         supervisor_verdict,
                         evaluated_at,
                         json.dumps(norm_orig_types, ensure_ascii=False) if norm_orig_types else None,
                         applied_delta,
+                        norm_fp_reason,
                         alert_id,
                     ],
                 )
@@ -1303,6 +1516,8 @@ def check_feishu_card_suppression(
     ).strip()
     same_day_once, confirmed_verdict, mute_days = _get_dedup_config(config_path)
     type_mute_rules = _get_type_mute_rules(config_path)
+    deferred_verdict, _, allow_re_escalation = get_deferred_feedback_settings(config_path)
+    is_re_escalated = bool(alert_data.get("re_escalated"))
     if not same_day_once and mute_days == 0 and not type_mute_rules:
         return None
 
@@ -1398,6 +1613,8 @@ def check_feishu_card_suppression(
                             if delta_days <= 0:
                                 continue
                             v_name = str(h_verdict or "").strip()
+                            if is_re_escalated and allow_re_escalation and deferred_verdict and v_name == deferred_verdict:
+                                continue
                             rule_days = type_mute_rules.get(v_name, 0)
                             if rule_days < 0 or (rule_days > 0 and delta_days <= rule_days):
                                 combined_types = _parse_json_or_list(h_types_raw) + _parse_json_or_list(h_orig_types_raw)
@@ -1520,6 +1737,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
     cb_cfg = cfg.get("callback") or {}
     verdict_field_name = str(cb_cfg.get("verdict_field_name") or "supervisor_verdict").strip()
     type_field_name = str(cb_cfg.get("type_field_name") or "alert_type").strip()
+    fp_reason_field_name, _, _, fp_verdict_name = _get_fp_reason_config()
 
     event = data.event
     action = event.action if event else None
@@ -1540,9 +1758,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
     ).strip()
     original_types = _parse_json_or_list(raw_value.get("original_types") or raw_value.get("types"))
     current_types = _parse_json_or_list(raw_value.get("types"))
-    effective_types = [selected_type] if selected_type else current_types
-    types_changed = bool(effective_types and original_types and effective_types != original_types)
-    types_override = effective_types if types_changed else None
+    card_schema = "2.0" if str(raw_value.get("card_schema") or "").strip() == "2.0" else "1.0"
 
     verdict = ""
     if action and action.input_value and str(action.input_value).strip():
@@ -1554,6 +1770,23 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
     elif raw_value.get("supervisor_verdict"):
         verdict = str(raw_value["supervisor_verdict"]).strip()
 
+    action_type = str(raw_value.get("action_type") or "").strip()
+    is_explicit_type_change = bool(not verdict and selected_type and action_type in ("", "change_type"))
+    type_was_edited = bool(
+        selected_type
+        and (is_explicit_type_change or not current_types or selected_type != current_types[0])
+    )
+    effective_types = [selected_type] if type_was_edited else current_types
+    types_changed = bool(effective_types and original_types and effective_types != original_types)
+    types_override = effective_types if types_changed else None
+
+    raw_fp_reason = str(
+        form_value.get(fp_reason_field_name)
+        or raw_value.get(fp_reason_field_name)
+        or ""
+    ).strip()
+    fp_reason: str | None = raw_fp_reason if (raw_fp_reason and verdict == fp_verdict_name) else None
+
     alert_id = str(raw_value.get("alert_id") or "")
     if not alert_id and raw_value.get("customer_id") and raw_value.get("analysis_date"):
         alert_id = f"{raw_value['customer_id']}_{raw_value['analysis_date']}"
@@ -1562,8 +1795,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
     open_chat_id = str(getattr(getattr(event, "context", None), "open_chat_id", "") or "").strip()
     resp = P2CardActionTriggerResponse()
 
-    action_type = str(raw_value.get("action_type") or "").strip()
-    if not verdict and selected_type and action_type in ("", "change_type"):
+    if is_explicit_type_change:
         if alert_id:
             try:
                 init_production_db()
@@ -1580,6 +1812,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
                             supervisor_verdict=existing_verdict,
                             evaluated_at=existing_record.get("evaluated_at"),
                             receive_id=open_chat_id,
+                            card_schema=card_schema,
                         ),
                     })
                     return resp
@@ -1605,11 +1838,13 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
         }
         _apply_at_target_hints(pending_record, raw_value, open_chat_id)
         resp.toast = CallBackToast({"type": "success", "content": f"已切换预警类型为: {selected_type}，请点击按钮确认"})
-        resp.card = CallBackCard({"type": "raw", "data": build_alert_card(pending_record, receive_id=open_chat_id)})
+        resp.card = CallBackCard(
+            {"type": "raw", "data": build_alert_card(pending_record, receive_id=open_chat_id, card_schema=card_schema)}
+        )
         return resp
 
     print(
-        f"[Feishu Callback] 收到主管评估: alert_id={alert_id}, {verdict_field_name}={verdict}, types={effective_types}, rule_ids={rule_ids_hint}",
+        f"[Feishu Callback] 收到主管评估: alert_id={alert_id}, {verdict_field_name}={verdict}, fp_reason={fp_reason}, types={effective_types}, rule_ids={rule_ids_hint}",
         flush=True,
     )
 
@@ -1635,6 +1870,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
         "advisor": str(raw_value.get("advisor") or "").strip(),
         "supervisor": str(raw_value.get("supervisor") or "").strip(),
         "receive_id": open_chat_id,
+        "false_positive_reason": fp_reason,
     }
 
     try:
@@ -1648,6 +1884,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
             sync_bitable=False,
             lock_after_eval=True,
             fallback_record=fallback_ctx,
+            false_positive_reason=fp_reason,
         )
     except Exception as exc:
         print(f"[Feishu Callback] 数据库更新失败，拒绝覆盖群卡片与多维表格: alert_id={alert_id}, err={exc}", flush=True)
@@ -1663,7 +1900,8 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
         existing_verdict = str(updated_record.get("supervisor_verdict") or "")
         resp.toast = CallBackToast({"type": "warning", "content": f"该预警已完成评估: {existing_verdict}，不可重复操作"})
     else:
-        resp.toast = CallBackToast({"type": "success", "content": f"已记录评估: {verdict}"})
+        toast_msg = f"已记录评估: {verdict}（{fp_reason}）" if fp_reason else f"已记录评估: {verdict}"
+        resp.toast = CallBackToast({"type": "success", "content": toast_msg})
 
     if updated_record:
         _apply_at_target_hints(updated_record, raw_value, open_chat_id)
@@ -1674,6 +1912,7 @@ def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse
             supervisor_verdict=updated_record.get("supervisor_verdict"),
             evaluated_at=updated_record.get("evaluated_at"),
             receive_id=open_chat_id,
+            card_schema=card_schema,
         )
         resp.card = CallBackCard({"type": "raw", "data": new_card})
     return resp

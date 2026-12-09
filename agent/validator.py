@@ -99,9 +99,13 @@ def validate_model_output(
                 p_type_hint = str(ts_hint[0]).strip() if isinstance(ts_hint, list) and ts_hint else ""
                 raw_alert["owner"] = DEFAULT_ALERT_OWNER_BY_TYPE.get(p_type_hint, "advisor")
 
+            # 4) 默认补齐 re_escalated 布尔标记（兼容未输出该字段的历史/降级响应）
+            if "re_escalated" not in raw_alert or raw_alert.get("re_escalated") is None:
+                raw_alert["re_escalated"] = False
+
         alert = exact_keys(
             raw_alert,
-            {"types", "owner", "details", "message_ids", "rule_ids", "detected_at"},
+            {"types", "owner", "details", "message_ids", "rule_ids", "detected_at", "re_escalated"},
             "snapshot.alert",
         )
         allowed_alert_types: set[str] = ALLOWED_ALERT_TYPES | {
@@ -159,6 +163,8 @@ def validate_model_output(
 
         if not isinstance(alert["details"], str) or not alert["details"].strip():
             raise ValueError("snapshot.alert.details 必须是非空字符串")
+        if not isinstance(alert["re_escalated"], bool):
+            raise ValueError("snapshot.alert.re_escalated 必须是布尔值 (true/false)")
 
         ids = evidence_ids(
             alert["message_ids"],
@@ -166,6 +172,10 @@ def validate_model_output(
             available_evidence_ids,
             required=True,
         )
+        if alert["re_escalated"] and today_all and not (set(ids) & today_all):
+            raise ValueError(
+                "snapshot.alert.re_escalated 为 true 时，必须至少引用一条今日聊天记录作为风险延续或恶化升级的直接证据！"
+            )
 
         raw_rule_ids = alert["rule_ids"]
         if not isinstance(raw_rule_ids, list) or any(not isinstance(item, str) for item in raw_rule_ids):

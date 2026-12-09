@@ -57,6 +57,14 @@ callback:
   label: "意见"
   time_label: "评估时间"
   show_rule_ids_after_eval: false
+  false_positive_reason_field_name: "false_positive_reason"
+  false_positive_reason_label: "误报原因"
+  false_positive_reasons:
+    - "历史问题已解决"
+    - "正常服务响应时间内"
+    - "已通过文件或其他渠道处理"
+    - "AI理解偏差"
+    - "正常申请进展"
   type_options:
     - "顾问专业性"
     - "文书问题"
@@ -93,5 +101,6 @@ dedup:
   confirmed_mute_days: 30
   deferred_verdict: "暂不发起"
   deferred_mute_days: 7
+  deferred_allow_re_escalation: true
   false_positive_verdict: "误报"
   false_positive_mute_days: 7
