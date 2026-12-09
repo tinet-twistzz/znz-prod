@@ -64,6 +64,7 @@ def build_rolling_input(
     previous_snapshot: dict[str, Any] | None,
     current_state: dict[str, Any],
     multi_label: bool = MULTI_LABEL,
+    prior_feedbacks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """多日滚动渐进披露输入构建（核心流水线输入装配器）。"""
     items = current_state.get("items", {})
@@ -117,7 +118,7 @@ def build_rolling_input(
     model_state["applications"] = applications_proj
 
     messages = (payload.get("days") or {}).get(day) or []
-    return {
+    rolling_input: dict[str, Any] = {
         "analysis_date": day,
         "as_of_time": max(
             (m.get("sent_at", "") for m in messages if isinstance(m, dict) and m.get("sent_at")),
@@ -129,3 +130,14 @@ def build_rolling_input(
         "open_items": open_items,
         "messages": [compact_chat_message(m) for m in messages if isinstance(m, dict)],
     }
+    if prior_feedbacks:
+        rolling_input["prior_alert_feedbacks"] = [
+            {
+                key: fb[key]
+                for key in ("alert_id", "analysis_date", "types", "details", "supervisor_verdict", "evaluated_at")
+                if key in fb
+            }
+            for fb in prior_feedbacks
+            if isinstance(fb, dict)
+        ]
+    return rolling_input

@@ -24,12 +24,14 @@ from db_adapter import (
     connect_db,
     init_production_db,
     load_customer_context_before_day,
+    load_recent_deferred_feedbacks,
     resolve_db_url,
     save_daily_slice_run,
 )
 from feishu_bot import (
     check_feishu_card_suppression,
     clear_alert_feedback,
+    get_deferred_feedback_settings,
     save_alert_to_db,
     send_alert_to_feishu,
 )
@@ -121,6 +123,15 @@ def _run_analyze_job(
         if previous_snapshot and not prior_snapshots:
             prior_snapshots = [previous_snapshot]
 
+        deferred_verdict, deferred_window_days, _ = get_deferred_feedback_settings()
+        prior_feedbacks = load_recent_deferred_feedbacks(
+            cid,
+            day,
+            deferred_verdict=deferred_verdict,
+            window_days=deferred_window_days,
+            db_path=db_path,
+        )
+
         slice_out = run_single_slice(
             cid=cid,
             day=day,
@@ -130,6 +141,7 @@ def _run_analyze_job(
             multi_label=multi_label,
             enable_tools=enable_tools,
             previous_snapshot=previous_snapshot,
+            prior_feedbacks=prior_feedbacks,
         )
 
         result = slice_out["result"]
@@ -166,6 +178,7 @@ def _run_analyze_job(
                 "details": alert_obj.get("details") or "",
                 "message_ids": alert_obj.get("message_ids") or [],
                 "rule_ids": alert_obj.get("rule_ids") or [],
+                "re_escalated": bool(alert_obj.get("re_escalated", False)),
             }
             if receive_id:
                 send_alert_to_feishu(

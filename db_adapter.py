@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -198,7 +199,8 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 feishu_message_id VARCHAR(128),
                 advisor VARCHAR(128),
                 supervisor VARCHAR(128),
-                receive_id VARCHAR(128)
+                receive_id VARCHAR(128),
+                false_positive_reason VARCHAR(64)
             );
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS feishu_message_id VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS original_types TEXT;
@@ -206,6 +208,7 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS advisor VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS supervisor VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS receive_id VARCHAR(128);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS false_positive_reason VARCHAR(64);
             CREATE INDEX IF NOT EXISTS idx_feishu_feedback_cust_verdict_date ON feishu_alert_feedback (customer_id, supervisor_verdict, analysis_date DESC);
             CREATE TABLE IF NOT EXISTS playbook_rules_ledger (
                 alert_type VARCHAR(64),
@@ -417,6 +420,92 @@ def load_customer_context_before_day(
     return past_days, state_before_obj, priors
 
 
+def load_recent_deferred_feedbacks(
+    cid: str,
+    adate: str,
+    deferred_verdict: str = "暂不发起",
+    window_days: int = 7,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """加载客户在 adate 之前窗口期内仍生效的“暂不发起”人工反馈记录，供后续 AI 结合最新群聊判断风险是否升级或解决。"""
+    if not cid or not adate or window_days == 0 or not deferred_verdict:
+        return []
+    try:
+        curr_dt = date.fromisoformat(str(adate).strip())
+    except ValueError:
+        return []
+    curr_iso = curr_dt.isoformat()
+    min_iso = (curr_dt - timedelta(days=window_days)).isoformat() if window_days > 0 else ""
+
+    init_production_db(db_path)
+    with connect_db(db_path, read_only=True) as con:
+        if min_iso:
+            rows = con.execute(
+                """
+                SELECT alert_id, analysis_date, types, original_types, details, supervisor_verdict, evaluated_at
+                FROM feishu_alert_feedback
+                WHERE customer_id = %s
+                  AND supervisor_verdict IS NOT NULL
+                  AND analysis_date IS NOT NULL
+                  AND analysis_date >= %s
+                  AND analysis_date < %s
+                ORDER BY analysis_date DESC
+                """,
+                [str(cid), min_iso, curr_iso],
+            ).fetchall()
+        else:
+            rows = con.execute(
+                """
+                SELECT alert_id, analysis_date, types, original_types, details, supervisor_verdict, evaluated_at
+                FROM feishu_alert_feedback
+                WHERE customer_id = %s
+                  AND supervisor_verdict IS NOT NULL
+                  AND analysis_date IS NOT NULL
+                  AND analysis_date < %s
+                ORDER BY analysis_date DESC
+                """,
+                [str(cid), curr_iso],
+            ).fetchall()
+
+    def _parse_types(raw: Any) -> list[str]:
+        if isinstance(raw, list):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                return [raw.strip()]
+        return []
+
+    seen_types: set[str] = set()
+    deferred_items: list[dict[str, Any]] = []
+    for aid, fb_date, types_raw, orig_types_raw, details, verdict, evaluated_at in rows:
+        v_str = str(verdict or "").strip()
+        item_types = _parse_types(types_raw) or _parse_types(orig_types_raw)
+        if not item_types:
+            continue
+        if v_str != deferred_verdict:
+            seen_types.update(item_types)
+            continue
+        active_types = [t for t in item_types if t not in seen_types]
+        if not active_types:
+            continue
+        seen_types.update(active_types)
+        deferred_items.append(
+            {
+                "alert_id": str(aid or ""),
+                "analysis_date": str(fb_date or ""),
+                "types": active_types,
+                "details": str(details or ""),
+                "supervisor_verdict": v_str,
+                "evaluated_at": str(evaluated_at or ""),
+            }
+        )
+    return deferred_items
+
+
 def _load_customer_payload_with_con(con: _PgConnectionWrapper, cid: str) -> dict[str, Any] | None:
     rows = con.execute(
         "SELECT group_id, analysis_date, messages_json FROM chat_messages_store WHERE id_cust = %s ORDER BY analysis_date",
@@ -443,13 +532,16 @@ def load_harmful_cases_for_rule(
     alert_type: str,
     source_cust_ids: str | list[str],
     db_path: Path | str | None = None,
+    max_cases: int = 5,
 ) -> list[dict[str, Any]]:
-    """当规则 count 达到阈值触发 Hook 时，从单一数据库中直接提取引起该扣分（误报或改类型）的完整上下文。"""
+    """当规则 count 达到阈值触发 Hook 时，仅提取本轮触发扣分的关联案例（由 source_cust_ids 精确限定并限制上限）。"""
     src_ids = (
         [str(x).strip() for x in json.loads(source_cust_ids or "[]") if str(x).strip()]
         if isinstance(source_cust_ids, str)
         else [str(x).strip() for x in (source_cust_ids or []) if str(x).strip()]
     )
+    if max_cases > 0 and len(src_ids) > max(max_cases * 4, 20):
+        src_ids = src_ids[-max(max_cases * 4, 20):]
     cases: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     payload_cache: dict[str, dict[str, Any] | None] = {}
@@ -458,23 +550,28 @@ def load_harmful_cases_for_rule(
             placeholders = ", ".join("%s" for _ in src_ids)
             sql = f"""
                 SELECT alert_id, customer_id, customer_name, analysis_date, types, details,
-                       message_ids, rule_ids, supervisor_verdict
+                       message_ids, rule_ids, supervisor_verdict, false_positive_reason
                 FROM feishu_alert_feedback
-                WHERE (supervisor_verdict = '误报' OR alert_id IN ({placeholders}))
-                  AND (strpos(COALESCE(rule_ids, ''), %s) > 0 OR alert_id IN ({placeholders}))
+                WHERE alert_id IN ({placeholders})
+                ORDER BY analysis_date DESC
             """
-            params: list[Any] = [*src_ids, rule_id, *src_ids]
+            params: list[Any] = list(src_ids)
         else:
+            fallback_limit = max(1, max_cases * 3) if max_cases > 0 else 15
             sql = """
                 SELECT alert_id, customer_id, customer_name, analysis_date, types, details,
-                       message_ids, rule_ids, supervisor_verdict
+                       message_ids, rule_ids, supervisor_verdict, false_positive_reason
                 FROM feishu_alert_feedback
                 WHERE supervisor_verdict = '误报'
                   AND strpos(COALESCE(rule_ids, ''), %s) > 0
+                ORDER BY analysis_date DESC
+                LIMIT %s
             """
-            params = [rule_id]
+            params = [rule_id, fallback_limit]
         fb_rows = con.execute(sql, params).fetchall()
-        for aid, cid, cname, adate, types_str, det, mids_str, rids_str, verdict in fb_rows:
+        for aid, cid, cname, adate, types_str, det, mids_str, rids_str, verdict, fp_reason in fb_rows:
+            if max_cases > 0 and len(cases) >= max_cases:
+                break
             if verdict != "误报" and str(aid) not in src_ids:
                 continue
             rids = [str(x).strip() for x in (json.loads(rids_str) if rids_str else []) if str(x).strip()]
@@ -558,6 +655,7 @@ def load_harmful_cases_for_rule(
                     "predicted_types": pred_types,
                     "supervisor_corrected_types": fb_types if fb_types and fb_types != snap_types else [],
                     "supervisor_verdict": str(verdict or ""),
+                    "false_positive_reason": str(fp_reason or "").strip(),
                     "predicted_details": str(det or (snap_alert.get("details") if isinstance(snap_alert, dict) else "") or ""),
                     "multi_label": is_multi_label,
                     "day_summary": snap_summary,
@@ -581,6 +679,8 @@ def load_random_verification_slices(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """从单一数据库的线上切片记录中随机抽取未被设置为误报的回归验证样本。"""
+    if limit <= 0:
+        return []
     candidates = []
     seen: set[tuple[str, str]] = set()
     with connect_db(db_path, read_only=True) as con:
@@ -596,12 +696,18 @@ def load_random_verification_slices(
             LIMIT 200
             """
         ).fetchall()
+        filtered_rows: list[tuple[str, str, Any]] = []
         for r in rows:
             key = (str(r[0]), str(r[1]))
             if key in exclude_keys or key in seen:
                 continue
             seen.add(key)
-            snap_obj = json.loads(r[2]) if len(r) > 2 and r[2] else {}
+            filtered_rows.append((key[0], key[1], r[2] if len(r) > 2 else None))
+        if not filtered_rows:
+            return []
+        sampled_rows = random.Random(seed).sample(filtered_rows, min(limit, len(filtered_rows)))
+        for cid, adate, snap_raw in sampled_rows:
+            snap_obj = json.loads(snap_raw) if snap_raw else {}
             snap_alert = (snap_obj.get("alert") or {}) if isinstance(snap_obj, dict) else {}
             raw_types = snap_alert.get("types") if isinstance(snap_alert, dict) else None
             baseline_types = (
@@ -611,11 +717,11 @@ def load_random_verification_slices(
             )
             baseline_pred = baseline_types[0] if baseline_types else None
             baseline_details = str(snap_alert.get("details") or "") if isinstance(snap_alert, dict) else ""
-            state_before_obj, priors = _reconstruct_state_and_priors(con, str(r[0]), str(r[1]))
+            state_before_obj, priors = _reconstruct_state_and_priors(con, cid, adate)
             candidates.append(
                 {
-                    "cid": str(r[0]),
-                    "day": str(r[1]),
+                    "cid": cid,
+                    "day": adate,
                     "baseline_pred": baseline_pred,
                     "baseline_types": baseline_types,
                     "baseline_details": baseline_details,
@@ -624,6 +730,4 @@ def load_random_verification_slices(
                     "multi_label": len(baseline_types) > 1,
                 }
             )
-    if not candidates or limit <= 0:
-        return []
-    return random.Random(seed).sample(candidates, min(limit, len(candidates)))
+    return candidates

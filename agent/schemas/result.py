@@ -36,6 +36,10 @@ class AlertItem(BaseModel):
         default=None,
         description="系统识别出该风险的时间（UTC+8，RFC 3339 格式，由程序自动生成注入）",
     )
+    re_escalated: bool = Field(
+        default=False,
+        description="是否属于对近期人工标记为“暂不发起”的同类风险，结合今日新增恶化事实进行的升级复核预警；常规新发风险填 false",
+    )
 
     @model_validator(mode="before")
     @classmethod
