@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import random
 import re
 import threading
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 import psycopg
 import yaml
@@ -32,6 +34,10 @@ ALERT_TYPE_ORDER: tuple[str, ...] = tuple(DEFAULT_ALERT_OWNER_BY_TYPE.keys())
 _INITIALIZED_DBS: set[str] = set()
 _INIT_LOCK = threading.RLock()
 _SEED_LOCK = threading.RLock()
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_YAML_RELEASE_RULE_ID = "__yaml_release__"
+_YAML_SYNC_STATUS = "YAML_SYNCED"
+_YAML_SYNC_LOCK_KEY = 79184321
 
 
 def resolve_db_url(db_path: Path | str | None = None) -> str:
@@ -79,12 +85,100 @@ def connect_db(db_path: Path | str | None = None, read_only: bool = False) -> It
         con.close()
 
 
+def _parse_yaml_rules_map(ypath: Path) -> tuple[dict[str, dict[str, str]], str]:
+    items = yaml.safe_load(ypath.read_text(encoding="utf-8")) or []
+    rules_map: dict[str, dict[str, str]] = {}
+    for item in items:
+        if not (isinstance(item, dict) and isinstance(item.get("type"), str)):
+            continue
+        atype = item["type"].strip()
+        if not atype:
+            continue
+        for raw_ln in str(item.get("details") or "").strip().splitlines():
+            m = re.match(r"^-\s*\[([^\[\]]+)\]\s*(.+)$", raw_ln.strip())
+            if m:
+                rid, content = m.group(1).strip(), m.group(2).strip()
+                if rid and content:
+                    rules_map[rid] = {"alert_type": atype, "content": content}
+    canonical = json.dumps(rules_map, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    yaml_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return rules_map, yaml_hash
+
+
+def _insert_yaml_audit_row(
+    con: _PgConnectionWrapper,
+    patrol_id: str,
+    rid: str,
+    atype: str,
+    old_content: str,
+    new_content: str,
+    diagnosis: str,
+    rework_history_json: str,
+    final_status: str,
+    created_at: str,
+) -> None:
+    con.execute(
+        """
+        INSERT INTO patrol_audit_log (
+            patrol_id, rule_id, alert_type, attempts_used,
+            old_content, new_content, diagnosis,
+            rework_history_json, final_status, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (patrol_id) DO UPDATE SET
+            rule_id = EXCLUDED.rule_id,
+            alert_type = EXCLUDED.alert_type,
+            attempts_used = EXCLUDED.attempts_used,
+            old_content = EXCLUDED.old_content,
+            new_content = EXCLUDED.new_content,
+            diagnosis = EXCLUDED.diagnosis,
+            rework_history_json = EXCLUDED.rework_history_json,
+            final_status = EXCLUDED.final_status,
+            created_at = EXCLUDED.created_at
+        """,
+        [
+            patrol_id,
+            rid,
+            atype,
+            0,
+            old_content,
+            new_content,
+            diagnosis,
+            rework_history_json,
+            final_status,
+            created_at,
+        ],
+    )
+
+
+def _upsert_yaml_sync_baseline(
+    con: _PgConnectionWrapper,
+    rules_map: dict[str, dict[str, str]],
+    yaml_hash: str,
+    now_str: str,
+    diagnosis: str = "随代码发布同步预警细则基线",
+) -> None:
+    _insert_yaml_audit_row(
+        con=con,
+        patrol_id=f"yaml_sync_{yaml_hash[:16]}",
+        rid=_YAML_RELEASE_RULE_ID,
+        atype="__system__",
+        old_content="",
+        new_content=yaml_hash,
+        diagnosis=diagnosis,
+        rework_history_json=json.dumps(rules_map, ensure_ascii=False),
+        final_status=_YAML_SYNC_STATUS,
+        created_at=now_str,
+    )
+
+
 def seed_playbook_from_yaml(db_path: Path | str | None = None, yaml_path: Path | str | None = None) -> int:
     ypath = Path(yaml_path or DEFAULT_YAML_PATH)
     items = yaml.safe_load(ypath.read_text(encoding="utf-8"))
+    rules_map, yaml_hash = _parse_yaml_rules_map(ypath)
     with _SEED_LOCK:
         with connect_db(db_path) as con:
             with con.transaction():
+                con.execute("SELECT pg_advisory_xact_lock(%s)", [_YAML_SYNC_LOCK_KEY])
                 existing = {
                     str(r[0]): (int(r[1] or 0), str(r[2] or "[]"))
                     for r in con.execute(
@@ -113,7 +207,149 @@ def seed_playbook_from_yaml(db_path: Path | str | None = None, yaml_path: Path |
                     """,
                     rule_rows,
                 )
+                has_audit = con.execute("SELECT to_regclass('patrol_audit_log')").fetchone()
+                if has_audit and has_audit[0]:
+                    now_str = datetime.now(_SHANGHAI_TZ).isoformat(timespec="milliseconds")
+                    _upsert_yaml_sync_baseline(
+                        con,
+                        rules_map,
+                        yaml_hash,
+                        now_str,
+                        diagnosis="手动/初始化灌入预警细则基线",
+                    )
     return len(rule_rows)
+
+
+def sync_yaml_release_to_db(con: _PgConnectionWrapper, ypath: Path) -> int:
+    """在现有数据库上安全增量同步随代码发布更新的 YAML 规则，并保留线上教师已改写的未触碰规则。"""
+    if not ypath.exists():
+        return 0
+    curr_map, yaml_hash = _parse_yaml_rules_map(ypath)
+    if not curr_map:
+        return 0
+    now_str = datetime.now(_SHANGHAI_TZ).isoformat(timespec="milliseconds")
+    updated_count = 0
+    with con.transaction():
+        con.execute("SELECT pg_advisory_xact_lock(%s)", [_YAML_SYNC_LOCK_KEY])
+        db_rows = {
+            str(r[0]): {
+                "alert_type": str(r[1] or ""),
+                "content": str(r[2] or ""),
+                "count": int(r[3] or 0),
+                "source_cust_ids": str(r[4] or "[]"),
+            }
+            for r in con.execute(
+                "SELECT rule_id, alert_type, content, count, source_cust_ids FROM playbook_rules_ledger FOR UPDATE"
+            ).fetchall()
+        }
+        if not db_rows:
+            con.executemany(
+                """
+                INSERT INTO playbook_rules_ledger (alert_type, rule_id, content, count, source_cust_ids)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (rule_id) DO UPDATE SET
+                    alert_type = EXCLUDED.alert_type,
+                    content = EXCLUDED.content,
+                    count = EXCLUDED.count,
+                    source_cust_ids = EXCLUDED.source_cust_ids
+                """,
+                [(info["alert_type"], rid, info["content"], 0, "[]") for rid, info in curr_map.items()],
+            )
+            _upsert_yaml_sync_baseline(con, curr_map, yaml_hash, now_str, diagnosis="首次建表从 YAML 初始化规则台账")
+            return len(curr_map)
+
+        prev_row = con.execute(
+            """
+            SELECT new_content, rework_history_json
+            FROM patrol_audit_log
+            WHERE rule_id = %s AND final_status = %s
+            ORDER BY created_at DESC, ctid DESC
+            LIMIT 1
+            """,
+            [_YAML_RELEASE_RULE_ID, _YAML_SYNC_STATUS],
+        ).fetchone()
+        if prev_row and str(prev_row[0] or "") == yaml_hash:
+            return 0
+
+        db_map = {rid: {"alert_type": info["alert_type"], "content": info["content"]} for rid, info in db_rows.items()}
+        if curr_map == db_map:
+            if not prev_row:
+                _upsert_yaml_sync_baseline(con, curr_map, yaml_hash, now_str, diagnosis="首次对齐现有规则台账基线")
+            return 0
+
+        prev_map: dict[str, dict[str, str]] | None = None
+        if prev_row and prev_row[1]:
+            try:
+                parsed_prev = json.loads(str(prev_row[1]))
+                if isinstance(parsed_prev, dict):
+                    prev_map = parsed_prev
+            except Exception:
+                prev_map = None
+
+        for rid, curr_info in curr_map.items():
+            atype = curr_info["alert_type"]
+            curr_content = curr_info["content"]
+            rid_hash = hashlib.sha1(rid.encode("utf-8")).hexdigest()[:8]
+            patrol_id = f"yaml_{yaml_hash[:8]}_{rid_hash}"
+            if rid not in db_rows:
+                con.execute(
+                    """
+                    INSERT INTO playbook_rules_ledger (alert_type, rule_id, content, count, source_cust_ids)
+                    VALUES (%s, %s, %s, 0, '[]')
+                    ON CONFLICT (rule_id) DO UPDATE SET
+                        alert_type = EXCLUDED.alert_type,
+                        content = EXCLUDED.content,
+                        count = 0,
+                        source_cust_ids = '[]'
+                    """,
+                    [atype, rid, curr_content],
+                )
+                _insert_yaml_audit_row(
+                    con, patrol_id, rid, atype, "", curr_content,
+                    "随代码发布新增预警细则并自动入库", "[]", "APPLIED", now_str,
+                )
+                updated_count += 1
+                continue
+
+            db_atype = db_rows[rid]["alert_type"]
+            db_content = db_rows[rid]["content"]
+            differs_from_db = db_content != curr_content or db_atype != atype
+            if prev_map is None:
+                should_apply = differs_from_db
+            else:
+                prev_info = prev_map.get(rid)
+                yaml_changed = (
+                    not isinstance(prev_info, dict)
+                    or prev_info.get("content") != curr_content
+                    or prev_info.get("alert_type") != atype
+                )
+                should_apply = yaml_changed and differs_from_db
+
+            if should_apply:
+                con.execute(
+                    "UPDATE playbook_rules_ledger SET alert_type = %s, content = %s, count = 0, source_cust_ids = '[]' WHERE rule_id = %s",
+                    [atype, curr_content, rid],
+                )
+                _insert_yaml_audit_row(
+                    con, patrol_id, rid, atype, db_content, curr_content,
+                    "随代码发布同步预警细则变更（以教师修订口径自动入库）", "[]", "APPLIED", now_str,
+                )
+                updated_count += 1
+
+        if prev_map is not None:
+            for rid, prev_info in prev_map.items():
+                if rid not in curr_map and rid in db_rows:
+                    rid_hash = hashlib.sha1(rid.encode("utf-8")).hexdigest()[:8]
+                    patrol_id = f"yaml_{yaml_hash[:8]}_{rid_hash}"
+                    con.execute("DELETE FROM playbook_rules_ledger WHERE rule_id = %s", [rid])
+                    _insert_yaml_audit_row(
+                        con, patrol_id, rid, db_rows[rid]["alert_type"], db_rows[rid]["content"], "",
+                        "随代码发布移除已下线预警细则", "[]", "APPLIED", now_str,
+                    )
+                    updated_count += 1
+
+        _upsert_yaml_sync_baseline(con, curr_map, yaml_hash, now_str)
+    return updated_count
 
 
 def render_yaml_from_db(db_path: Path | str | None = None, out_yaml_path: Path | str | None = None) -> str:
@@ -238,11 +474,13 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
             );
             """
             )
-            cnt = con.execute("SELECT COUNT(*) FROM playbook_rules_ledger").fetchone()
-            need_seed = not cnt or int(cnt[0] or 0) == 0
-        if need_seed and ypath.exists():
-            seed_playbook_from_yaml(target, ypath)
-        elif not need_seed:
+            if ypath.exists():
+                sync_yaml_release_to_db(con, ypath)
+                need_render = True
+            else:
+                cnt = con.execute("SELECT COUNT(*) FROM playbook_rules_ledger").fetchone()
+                need_render = bool(cnt and int(cnt[0] or 0) > 0)
+        if need_render:
             render_yaml_from_db(target, ypath)
         _INITIALIZED_DBS.add(target)
 
