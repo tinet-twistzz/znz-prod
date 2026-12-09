@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -68,6 +69,12 @@ _CLIENT_CACHE: dict[tuple[str, str], lark.Client] = {}
 _BITABLE_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="feishu-bitable")
 _SCHEMA_LOCK = threading.Lock()
 _BITABLE_WRITE_LOCK = threading.RLock()
+_SCHEDULER_LOCK = threading.Lock()
+_SCHEDULER_STARTED = False
+_SCHEDULER_STOP_EVENT = threading.Event()
+_PUSH_RETRY_LOCK = threading.Lock()
+_PUSH_RETRY_COUNTS: dict[str, int] = {}
+_MAX_SCHEDULED_PUSH_RETRIES = 3
 
 
 @contextlib.contextmanager
@@ -1070,6 +1077,7 @@ def save_alert_to_db(
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
     patrol_config_path: Path | str = DEFAULT_CONFIG_PATH,
     sync_bitable: bool = True,
+    raise_on_db_error: bool = False,
 ) -> str:
     """将待评估的扁平预警记录存入 feishu_alert_feedback 表，并可选同步至多维表格。"""
     customer_id = str(alert_data.get("customer_id") or "")
@@ -1087,6 +1095,11 @@ def save_alert_to_db(
     advisor_val = str(alert_data.get("advisor") or "").strip() or None
     supervisor_val = str(alert_data.get("supervisor") or "").strip() or None
     receive_id_val = str(alert_data.get("receive_id") or alert_data.get("feishu_receive_id") or "").strip() or None
+    receive_id_type_val = (
+        str(alert_data.get("receive_id_type") or alert_data.get("feishu_receive_id_type") or "").strip() or None
+    )
+    scheduled_push_at_val = str(alert_data.get("scheduled_push_at") or "").strip() or None
+    re_escalated_val = bool(alert_data.get("re_escalated", False))
 
     try:
         init_production_db(db_path)
@@ -1132,9 +1145,9 @@ def save_alert_to_db(
                         evaluated_at, analysis_date, types, original_types, owner,
                         message_ids, rule_ids, supervisor_verdict, applied_score_delta,
                         details, feishu_message_id, advisor, supervisor, receive_id,
-                        false_positive_reason
+                        receive_id_type, false_positive_reason, scheduled_push_at, re_escalated
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     ON CONFLICT (alert_id) DO UPDATE SET
                         customer_id = EXCLUDED.customer_id,
@@ -1166,7 +1179,18 @@ def save_alert_to_db(
                             NULLIF(EXCLUDED.receive_id, ''),
                             feishu_alert_feedback.receive_id
                         ),
-                        false_positive_reason = EXCLUDED.false_positive_reason
+                        receive_id_type = COALESCE(
+                            NULLIF(EXCLUDED.receive_id_type, ''),
+                            feishu_alert_feedback.receive_id_type
+                        ),
+                        false_positive_reason = EXCLUDED.false_positive_reason,
+                        scheduled_push_at = CASE
+                            WHEN COALESCE(NULLIF(feishu_alert_feedback.feishu_message_id, ''), '') <> ''
+                              OR feishu_alert_feedback.supervisor_verdict IS NOT NULL
+                            THEN NULL
+                            ELSE EXCLUDED.scheduled_push_at
+                        END,
+                        re_escalated = EXCLUDED.re_escalated
                     """,
                     [
                         alert_id,
@@ -1187,10 +1211,15 @@ def save_alert_to_db(
                         advisor_val,
                         supervisor_val,
                         receive_id_val,
+                        receive_id_type_val,
                         eff_fp_reason,
+                        scheduled_push_at_val,
+                        re_escalated_val,
                     ],
                 )
     except Exception as exc:
+        if raise_on_db_error:
+            raise
         print(f"[Feishu DB] 数据库写入暂不可用，继续同步多维表格: {exc}", flush=True)
 
     if sync_bitable:
@@ -1215,7 +1244,8 @@ _ALERT_FEEDBACK_COLS = (
     "alert_id", "customer_id", "customer_name", "group_id", "evaluated_at",
     "analysis_date", "types", "original_types", "owner", "message_ids",
     "rule_ids", "supervisor_verdict", "applied_score_delta", "details",
-    "advisor", "supervisor", "receive_id", "false_positive_reason",
+    "advisor", "supervisor", "receive_id", "receive_id_type",
+    "false_positive_reason", "scheduled_push_at", "re_escalated",
 )
 
 
@@ -1238,7 +1268,8 @@ def _fetch_alert_feedback_record(con: Any, alert_id: str) -> dict[str, Any] | No
         SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
                analysis_date, types, original_types, owner, message_ids,
                rule_ids, supervisor_verdict, applied_score_delta, details,
-               advisor, supervisor, receive_id, false_positive_reason
+               advisor, supervisor, receive_id, receive_id_type,
+               false_positive_reason, scheduled_push_at, COALESCE(re_escalated, FALSE)
         FROM feishu_alert_feedback
         WHERE alert_id = %s
         """,
@@ -1636,6 +1667,7 @@ def send_alert_to_feishu(
     receive_id_type: str = "chat_id",
     db_path: Path | str | None = None,
     config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+    delete_on_send_error: bool = True,
 ) -> dict[str, Any]:
     """调用飞书发送消息 API 推送交互式预警卡片，并落库到 feishu_alert_feedback。"""
     enriched_alert, _, _ = _enrich_at_target(alert_data, receive_id=receive_id, config_path=config_path)
@@ -1667,7 +1699,12 @@ def send_alert_to_feishu(
     assert client.im is not None
 
     card_dict = build_alert_card(enriched_alert, config_path=config_path, receive_id=receive_id)
-    pre_alert = {**enriched_alert, "receive_id": receive_id}
+    pre_alert = {
+        **enriched_alert,
+        "receive_id": receive_id,
+        "receive_id_type": receive_id_type,
+        "scheduled_push_at": None,
+    }
     alert_id = save_alert_to_db(
         pre_alert, feishu_message_id="", db_path=db_path, config_path=config_path, sync_bitable=False
     )
@@ -1689,14 +1726,15 @@ def send_alert_to_feishu(
         if not resp.success():
             raise RuntimeError(f"飞书卡片发送失败: code={resp.code}, msg={resp.msg}")
     except Exception:
-        try:
-            with connect_db(db_path) as con:
-                con.execute(
-                    "DELETE FROM feishu_alert_feedback WHERE alert_id = %s AND supervisor_verdict IS NULL AND feishu_message_id IS NULL",
-                    [alert_id],
-                )
-        except Exception:
-            pass
+        if delete_on_send_error:
+            try:
+                with connect_db(db_path) as con:
+                    con.execute(
+                        "DELETE FROM feishu_alert_feedback WHERE alert_id = %s AND supervisor_verdict IS NULL AND feishu_message_id IS NULL",
+                        [alert_id],
+                    )
+            except Exception:
+                pass
         raise
 
     feishu_msg_id = str(getattr(resp.data, "message_id", "") or "").strip() or "sent"
@@ -1705,7 +1743,7 @@ def send_alert_to_feishu(
         with connect_db(db_path) as con:
             with _db_tx(con):
                 con.execute(
-                    "UPDATE feishu_alert_feedback SET feishu_message_id = COALESCE(NULLIF(%s, ''), feishu_message_id) WHERE alert_id = %s",
+                    "UPDATE feishu_alert_feedback SET feishu_message_id = COALESCE(NULLIF(%s, ''), feishu_message_id), scheduled_push_at = NULL WHERE alert_id = %s",
                     [feishu_msg_id, alert_id],
                 )
     except Exception as exc:
@@ -1730,6 +1768,341 @@ def send_alert_to_feishu(
         "external_payload": map_internal_to_external_payload(enriched_alert, config_path=config_path, receive_id=receive_id),
     }
 
+
+def _get_push_schedule_config(
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> tuple[bool, ZoneInfo, int, int, int]:
+    """读取定时推送配置：(是否启用, 时区, 小时, 分钟, 轮询间隔秒数)。"""
+    cfg = load_card_config(config_path)
+    s_cfg = cfg.get("schedule") or {}
+    if not isinstance(s_cfg, dict):
+        return True, SHANGHAI_TZ, 10, 0, 15
+    enabled = bool(s_cfg.get("enabled", True))
+    tz_name = str(s_cfg.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = SHANGHAI_TZ
+    raw_time = str(s_cfg.get("push_time") or "10:00").strip()
+    hour, minute = 10, 0
+    if ":" in raw_time:
+        parts = raw_time.split(":", 1)
+        try:
+            h_val = int(parts[0].strip())
+            m_val = int(parts[1].strip())
+            if 0 <= h_val <= 23 and 0 <= m_val <= 59:
+                hour, minute = h_val, m_val
+        except ValueError:
+            pass
+    try:
+        poll_secs = max(5, int(s_cfg.get("poll_interval_seconds", 15)))
+    except (TypeError, ValueError):
+        poll_secs = 15
+    return enabled, tz, hour, minute, poll_secs
+
+
+def compute_next_push_at(
+    reference_time: datetime | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> str:
+    """计算下一次北京时间 10:00 推送时间（若参考时间早于当日 10:00 则为当日 10:00，否则为次日 10:00）。"""
+    _, tz, hour, minute, _ = _get_push_schedule_config(config_path)
+    if reference_time is None:
+        ref_dt = datetime.now(tz)
+    elif reference_time.tzinfo is None:
+        ref_dt = reference_time.replace(tzinfo=tz)
+    else:
+        ref_dt = reference_time.astimezone(tz)
+    target_dt = ref_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if ref_dt >= target_dt:
+        target_dt = target_dt + timedelta(days=1)
+    return target_dt.isoformat(timespec="seconds")
+
+
+def schedule_alert_to_feishu(
+    alert_data: dict[str, Any],
+    receive_id: str,
+    receive_id_type: str = "chat_id",
+    db_path: Path | str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+    reference_time: datetime | None = None,
+    start_scheduler: bool = True,
+) -> dict[str, Any]:
+    """按配置将预警排入定时推送队列（默认北京时间 10:00）；若关闭定时开关则立即推送。"""
+    enabled, _, _, _, _ = _get_push_schedule_config(config_path)
+    if not enabled:
+        return send_alert_to_feishu(
+            alert_data,
+            receive_id=receive_id,
+            receive_id_type=receive_id_type,
+            db_path=db_path,
+            config_path=config_path,
+        )
+
+    enriched_alert, _, _ = _enrich_at_target(alert_data, receive_id=receive_id, config_path=config_path)
+    cid_str = str(enriched_alert.get("customer_id") or "")
+    adate_str = str(enriched_alert.get("analysis_date") or "")
+    alert_id = str(enriched_alert.get("alert_id") or f"{cid_str}_{adate_str}")
+
+    suppressed_reason = check_feishu_card_suppression(
+        enriched_alert, db_path=db_path, config_path=config_path
+    )
+    if suppressed_reason:
+        if not suppressed_reason.startswith("same_day_"):
+            try:
+                with connect_db(db_path) as con:
+                    con.execute(
+                        "DELETE FROM feishu_alert_feedback WHERE alert_id = %s AND (feishu_message_id IS NULL OR feishu_message_id = '') AND supervisor_verdict IS NULL",
+                        [alert_id],
+                    )
+            except Exception:
+                pass
+        print(
+            f"[Feishu Dedup] 跳过排入定时推送，不落预警库且不同步多维表格 (alert_id={alert_id}, reason={suppressed_reason})",
+            flush=True,
+        )
+        return {
+            "alert_id": alert_id,
+            "feishu_message_id": "",
+            "card_sent": False,
+            "scheduled": False,
+            "scheduled_push_at": None,
+            "suppressed_reason": suppressed_reason,
+            "receive_id": receive_id,
+            "receive_id_type": receive_id_type,
+            "external_payload": map_internal_to_external_payload(
+                enriched_alert, config_path=config_path, receive_id=receive_id
+            ),
+        }
+
+    scheduled_push_at = compute_next_push_at(reference_time=reference_time, config_path=config_path)
+    pre_alert = {
+        **enriched_alert,
+        "alert_id": alert_id,
+        "receive_id": receive_id,
+        "receive_id_type": receive_id_type,
+        "scheduled_push_at": scheduled_push_at,
+    }
+    alert_id = save_alert_to_db(
+        pre_alert,
+        feishu_message_id="",
+        db_path=db_path,
+        config_path=config_path,
+        sync_bitable=False,
+        raise_on_db_error=True,
+    )
+    with _PUSH_RETRY_LOCK:
+        _PUSH_RETRY_COUNTS.pop(alert_id, None)
+    if start_scheduler:
+        ensure_push_scheduler_started(db_path=db_path, config_path=config_path)
+    print(
+        f"[Feishu Schedule] 已加入定时推送队列: alert_id={alert_id}, scheduled_push_at={scheduled_push_at}, receive_id={receive_id}",
+        flush=True,
+    )
+    return {
+        "alert_id": alert_id,
+        "feishu_message_id": "",
+        "card_sent": False,
+        "scheduled": True,
+        "scheduled_push_at": scheduled_push_at,
+        "suppressed_reason": None,
+        "receive_id": receive_id,
+        "receive_id_type": receive_id_type,
+        "external_payload": map_internal_to_external_payload(
+            enriched_alert, config_path=config_path, receive_id=receive_id
+        ),
+    }
+
+
+def _claim_due_scheduled_alerts(
+    now_iso: str,
+    limit: int = 50,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """原子认领到期的待推送预警记录，避免多实例或并发线程重复发送。"""
+    init_production_db(db_path)
+    with connect_db(db_path) as con:
+        with _db_tx(con):
+            lock_clause = " FOR UPDATE SKIP LOCKED" if getattr(con, "is_postgres", False) else ""
+            rows = con.execute(
+                f"""
+                SELECT alert_id, customer_id, customer_name, group_id, evaluated_at,
+                       analysis_date, types, original_types, owner, message_ids,
+                       rule_ids, supervisor_verdict, applied_score_delta, details,
+                       advisor, supervisor, receive_id, receive_id_type,
+                       false_positive_reason, scheduled_push_at, COALESCE(re_escalated, FALSE)
+                FROM feishu_alert_feedback
+                WHERE scheduled_push_at IS NOT NULL
+                  AND scheduled_push_at <= %s
+                  AND (feishu_message_id IS NULL OR feishu_message_id = '')
+                  AND supervisor_verdict IS NULL
+                ORDER BY scheduled_push_at ASC, analysis_date ASC, alert_id ASC
+                LIMIT %s{lock_clause}
+                """,
+                [now_iso, limit],
+            ).fetchall()
+            if not rows:
+                return []
+            records = [dict(zip(_ALERT_FEEDBACK_COLS, r)) for r in rows]
+            claimed_ids = [str(rec["alert_id"]) for rec in records]
+            placeholders = ", ".join("%s" for _ in claimed_ids)
+            con.execute(
+                f"UPDATE feishu_alert_feedback SET scheduled_push_at = NULL WHERE alert_id IN ({placeholders})",
+                claimed_ids,
+            )
+            return records
+
+
+def dispatch_due_scheduled_alerts(
+    db_path: Path | str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+    now_dt: datetime | None = None,
+    pace_seconds: float = 0.05,
+) -> dict[str, Any]:
+    """扫描并发送所有已到推送时间的飞书预警卡片。"""
+    _, tz, _, _, _ = _get_push_schedule_config(config_path)
+    curr_dt = (now_dt.astimezone(tz) if now_dt and now_dt.tzinfo else (now_dt.replace(tzinfo=tz) if now_dt else datetime.now(tz)))
+    now_iso = curr_dt.isoformat(timespec="seconds")
+
+    sent_ids: list[str] = []
+    suppressed_ids: list[str] = []
+    failed_ids: list[str] = []
+
+    while True:
+        claimed = _claim_due_scheduled_alerts(now_iso, limit=50, db_path=db_path)
+        if not claimed:
+            break
+        for rec in claimed:
+            aid = str(rec.get("alert_id") or "")
+            recv_id = str(rec.get("receive_id") or os.environ.get("FEISHU_DEFAULT_RECEIVE_ID") or "").strip()
+            recv_type = str(rec.get("receive_id_type") or "chat_id").strip() or "chat_id"
+            if not recv_id:
+                print(f"[Feishu Schedule] 跳过缺少 receive_id 的定时预警: alert_id={aid}", flush=True)
+                failed_ids.append(aid)
+                continue
+            alert_payload = {
+                "alert_id": aid,
+                "customer_id": str(rec.get("customer_id") or ""),
+                "customer_name": str(rec.get("customer_name") or ""),
+                "group_id": str(rec.get("group_id") or ""),
+                "analysis_date": str(rec.get("analysis_date") or ""),
+                "types": _parse_json_or_list(rec.get("types")),
+                "owner": str(rec.get("owner") or "advisor"),
+                "advisor": str(rec.get("advisor") or ""),
+                "supervisor": str(rec.get("supervisor") or ""),
+                "details": str(rec.get("details") or ""),
+                "message_ids": _parse_json_or_list(rec.get("message_ids")),
+                "rule_ids": _parse_json_or_list(rec.get("rule_ids")),
+                "re_escalated": bool(rec.get("re_escalated", False)),
+            }
+            try:
+                res = send_alert_to_feishu(
+                    alert_payload,
+                    receive_id=recv_id,
+                    receive_id_type=recv_type,
+                    db_path=db_path,
+                    config_path=config_path,
+                    delete_on_send_error=False,
+                )
+                if res.get("card_sent"):
+                    sent_ids.append(aid)
+                    with _PUSH_RETRY_LOCK:
+                        _PUSH_RETRY_COUNTS.pop(aid, None)
+                    if pace_seconds > 0:
+                        time.sleep(pace_seconds)
+                else:
+                    suppressed_reason = str(res.get("suppressed_reason") or "")
+                    suppressed_ids.append(aid)
+                    if suppressed_reason and not suppressed_reason.startswith("same_day_"):
+                        try:
+                            with connect_db(db_path) as con:
+                                con.execute(
+                                    "DELETE FROM feishu_alert_feedback WHERE alert_id = %s AND (feishu_message_id IS NULL OR feishu_message_id = '') AND supervisor_verdict IS NULL",
+                                    [aid],
+                                )
+                        except Exception:
+                            pass
+            except Exception as exc:
+                failed_ids.append(aid)
+                with _PUSH_RETRY_LOCK:
+                    attempt = _PUSH_RETRY_COUNTS.get(aid, 0) + 1
+                    _PUSH_RETRY_COUNTS[aid] = attempt
+                if attempt <= _MAX_SCHEDULED_PUSH_RETRIES:
+                    retry_at = (curr_dt + timedelta(seconds=60 * attempt)).isoformat(timespec="seconds")
+                    try:
+                        with connect_db(db_path) as con:
+                            con.execute(
+                                "UPDATE feishu_alert_feedback SET scheduled_push_at = %s WHERE alert_id = %s AND (feishu_message_id IS NULL OR feishu_message_id = '') AND supervisor_verdict IS NULL",
+                                [retry_at, aid],
+                            )
+                    except Exception:
+                        pass
+                    print(
+                        f"[Feishu Schedule] 定时卡片发送失败，将在 {retry_at} 重试 (第 {attempt}/{_MAX_SCHEDULED_PUSH_RETRIES} 次, alert_id={aid}): {exc}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[Feishu Schedule] 定时卡片发送失败且已达最大重试次数，放弃重试 (alert_id={aid}): {exc}",
+                        flush=True,
+                    )
+
+    if sent_ids or suppressed_ids or failed_ids:
+        print(
+            f"[Feishu Schedule] 本轮定时推送完成: sent={len(sent_ids)}, suppressed={len(suppressed_ids)}, failed={len(failed_ids)}",
+            flush=True,
+        )
+    return {
+        "checked_at": now_iso,
+        "sent_count": len(sent_ids),
+        "sent_ids": sent_ids,
+        "suppressed_count": len(suppressed_ids),
+        "failed_count": len(failed_ids),
+        "failed_ids": failed_ids,
+    }
+
+
+def start_push_scheduler(
+    db_path: Path | str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> None:
+    """阻塞运行定时推送循环，在每日北京时间 10:00 触发到期预警卡片推送。"""
+    print("[Feishu Schedule] 定时推送调度器已启动（默认每日北京时间 10:00）...", flush=True)
+    while not _SCHEDULER_STOP_EVENT.is_set():
+        try:
+            dispatch_due_scheduled_alerts(db_path=db_path, config_path=config_path)
+        except Exception as exc:
+            print(f"[Feishu Schedule] 调度循环异常: {exc}", flush=True)
+        try:
+            _, tz, hour, minute, poll_secs = _get_push_schedule_config(config_path)
+            now_dt = datetime.now(tz)
+            next_boundary = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if now_dt >= next_boundary:
+                next_boundary = next_boundary + timedelta(days=1)
+            secs_to_boundary = max(0.2, (next_boundary - now_dt).total_seconds() + 0.05)
+            wait_secs = min(float(poll_secs), secs_to_boundary)
+        except Exception:
+            wait_secs = 15.0
+        _SCHEDULER_STOP_EVENT.wait(wait_secs)
+
+
+def ensure_push_scheduler_started(
+    db_path: Path | str | None = None,
+    config_path: Path | str = DEFAULT_CARD_CONFIG_PATH,
+) -> bool:
+    """幂等确保后台定时推送线程已启动。"""
+    global _SCHEDULER_STARTED
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER_STARTED:
+            return False
+        _SCHEDULER_STARTED = True
+        threading.Thread(
+            target=start_push_scheduler,
+            kwargs={"db_path": db_path, "config_path": config_path},
+            daemon=True,
+            name="feishu-push-scheduler",
+        ).start()
+        return True
 
 def handle_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
     """处理飞书长连接收到的卡片交互事件 (card.action.trigger)，按配置提取回送字段并落库。"""
@@ -1965,6 +2338,7 @@ def main() -> None:
     parser.add_argument("--listen", action="store_true", help="启动飞书 WebSocket 长连接监听回调")
     parser.add_argument("--list-chats", action="store_true", help="列出当前机器人所在的飞书群 chat_id")
     parser.add_argument("--sync-bitable", action="store_true", help="将数据库中已有的预警记录全量同步至飞书多维表格")
+    parser.add_argument("--dispatch-due", action="store_true", help="立即检查并推送已到定时发送时间的预警卡片")
     args = parser.parse_args()
 
     if args.list_chats:
@@ -1975,6 +2349,11 @@ def main() -> None:
     if args.sync_bitable:
         synced = sync_all_db_alerts_to_bitable()
         print(json.dumps({"synced_count": len(synced), "record_ids": synced}, ensure_ascii=False, indent=2))
+        return
+
+    if args.dispatch_due:
+        report = dispatch_due_scheduled_alerts()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return
 
     if args.listen:

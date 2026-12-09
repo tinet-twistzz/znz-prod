@@ -1,11 +1,12 @@
 """纯生产环境 HTTP 服务入口：
 提供单日聊天切片风险推理落库 (/api/v1/analyze)、教师模型规则 Hook 触发 (/api/v1/patrol/run) 与健康检查 (/api/health)，
-并支持同进程挂载飞书 WebSocket 长连接。
+并在分析完成后按配置于每日北京时间 10:00 统一推送飞书预警卡片（支持同进程挂载飞书 WebSocket 长连接）。
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import heapq
 import itertools
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import threading
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, request
 
@@ -31,14 +33,16 @@ from db_adapter import (
 from feishu_bot import (
     check_feishu_card_suppression,
     clear_alert_feedback,
+    ensure_push_scheduler_started,
     get_deferred_feedback_settings,
     save_alert_to_db,
-    send_alert_to_feishu,
+    schedule_alert_to_feishu,
 )
 from rule_patrol.patrol_engine import run_patrol_once
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 ANALYZE_MAX_WORKERS = int(os.getenv("ANALYZE_MAX_WORKERS", "20"))
 ANALYZE_EXECUTOR = ThreadPoolExecutor(max_workers=ANALYZE_MAX_WORKERS, thread_name_prefix="analyze-worker")
@@ -105,8 +109,9 @@ def _run_analyze_job(
     receive_id: str,
     receive_id_type: str,
     db_path: str,
+    received_at: datetime | None = None,
 ) -> None:
-    """后台线程池执行单切片推理、落库与飞书推送任务。"""
+    """后台线程池执行单切片推理、落库与飞书定时推送排期任务。"""
     try:
         db_past_days, db_state_before, db_priors = load_customer_context_before_day(cid, day, db_path=db_path)
 
@@ -181,8 +186,12 @@ def _run_analyze_job(
                 "re_escalated": bool(alert_obj.get("re_escalated", False)),
             }
             if receive_id:
-                send_alert_to_feishu(
-                    flat_alert, receive_id=receive_id, receive_id_type=receive_id_type, db_path=db_path
+                schedule_alert_to_feishu(
+                    flat_alert,
+                    receive_id=receive_id,
+                    receive_id_type=receive_id_type,
+                    db_path=db_path,
+                    reference_time=received_at,
                 )
             else:
                 suppressed_reason = check_feishu_card_suppression(flat_alert, db_path=db_path)
@@ -234,7 +243,7 @@ def health_check():
 
 @app.post("/api/v1/analyze")
 def analyze_daily_slice():
-    """生产单日推理异步接口：同步校验入参格式后投入 20 线程后台队列执行推理、落库与飞书推送。"""
+    """生产单日推理异步接口：同步校验入参格式后投入 20 线程后台队列执行推理、落库并排入北京时间 10:00 推送队列。"""
     body = request.get_json(silent=True) or {}
     day = str(body.get("day") or body.get("analysis_date") or "").strip()
     payload = body.get("payload")
@@ -278,6 +287,7 @@ def analyze_daily_slice():
     supervisor = str(body.get("supervisor") or payload.get("supervisor") or "").strip()
     receive_id = str(body.get("feishu_receive_id") or os.environ.get("FEISHU_DEFAULT_RECEIVE_ID") or "").strip()
     receive_id_type = str(body.get("feishu_receive_id_type") or "chat_id").strip()
+    received_at = datetime.now(SHANGHAI_TZ)
 
     _enqueue_customer_job(
         cid=cid,
@@ -296,6 +306,7 @@ def analyze_daily_slice():
         receive_id=receive_id,
         receive_id_type=receive_id_type,
         db_path=db_path,
+        received_at=received_at,
     )
 
     return jsonify({
@@ -315,6 +326,8 @@ def trigger_patrol():
 
 if __name__ == "__main__":
     init_production_db()
+    if os.environ.get("FLASK_DEBUG") != "1" or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        ensure_push_scheduler_started(db_path=resolve_db_url())
     if os.environ.get("ENABLE_FEISHU_WS") == "1":
         from feishu_bot import start_ws_listener
         threading.Thread(target=start_ws_listener, daemon=True, name="feishu-ws").start()

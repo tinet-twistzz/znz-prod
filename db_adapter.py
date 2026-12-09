@@ -200,7 +200,10 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
                 advisor VARCHAR(128),
                 supervisor VARCHAR(128),
                 receive_id VARCHAR(128),
-                false_positive_reason VARCHAR(64)
+                receive_id_type VARCHAR(32),
+                false_positive_reason VARCHAR(64),
+                scheduled_push_at VARCHAR(32),
+                re_escalated BOOLEAN DEFAULT FALSE
             );
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS feishu_message_id VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS original_types TEXT;
@@ -208,8 +211,12 @@ def init_production_db(db_path: Path | str | None = None, yaml_path: Path | str 
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS advisor VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS supervisor VARCHAR(128);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS receive_id VARCHAR(128);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS receive_id_type VARCHAR(32);
             ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS false_positive_reason VARCHAR(64);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS scheduled_push_at VARCHAR(32);
+            ALTER TABLE feishu_alert_feedback ADD COLUMN IF NOT EXISTS re_escalated BOOLEAN DEFAULT FALSE;
             CREATE INDEX IF NOT EXISTS idx_feishu_feedback_cust_verdict_date ON feishu_alert_feedback (customer_id, supervisor_verdict, analysis_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_feishu_feedback_scheduled_push ON feishu_alert_feedback (scheduled_push_at) WHERE scheduled_push_at IS NOT NULL;
             CREATE TABLE IF NOT EXISTS playbook_rules_ledger (
                 alert_type VARCHAR(64),
                 rule_id VARCHAR(64) PRIMARY KEY,
