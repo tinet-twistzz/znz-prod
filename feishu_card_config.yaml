@@ -104,3 +104,10 @@ dedup:
   deferred_allow_re_escalation: true
   false_positive_verdict: "误报"
   false_positive_mute_days: 7
+
+# 5. 定时推送配置（默认每日北京时间 10:00 统一推送；设为 enabled: false 可恢复分析完成即刻推送）
+schedule:
+  enabled: true
+  timezone: "Asia/Shanghai"
+  push_time: "10:00"
+  poll_interval_seconds: 15
